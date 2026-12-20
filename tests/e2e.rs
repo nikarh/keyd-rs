@@ -231,6 +231,21 @@ impl Drop for Running {
     }
 }
 
+/// A helper process (strace), interrupted and waited for when dropped.
+struct Helper(Child);
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_child(&self.0),
+                rustix::process::Signal::INT,
+            );
+        }
+        let _ = self.0.wait();
+    }
+}
+
 /// A daemon under test, its log read line by line.
 struct Daemon {
     bin: PathBuf,
@@ -1032,7 +1047,7 @@ q = '
 fn syscalls_during(pid: u32, f: impl FnOnce()) -> Vec<(String, u32)> {
     let file = "/run/e2e/strace";
     let _ = std::fs::remove_file(file);
-    let strace = Running(
+    let strace = Helper(
         Command::new("strace")
             .args(["-f", "-c", "-S", "calls", "-o", file, "-p"])
             .arg(pid.to_string())
@@ -1045,10 +1060,6 @@ fn syscalls_during(pid: u32, f: impl FnOnce()) -> Vec<(String, u32)> {
     f();
     std::thread::sleep(Duration::from_millis(100));
     // strace writes its summary when interrupted.
-    let _ = rustix::process::kill_process(
-        rustix::process::Pid::from_child(&strace.0),
-        rustix::process::Signal::INT,
-    );
     drop(strace);
 
     // "% time  seconds  usecs/call  calls  [errors]  syscall" rows, then a total.

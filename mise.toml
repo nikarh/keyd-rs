@@ -30,3 +30,7 @@ run = "e2e/run.sh {{arg(name='filter', default='')}}"
 description = "Time the keyboard core against keyd's (BENCH_PROFILE=1: where the instructions go)"
 run = "cargo bench --bench core"
 env = { CARGO_PROFILE_BENCH_STRIP = "false", CARGO_PROFILE_BENCH_DEBUG = "line-tables-only" }
+
+[tasks.deny]
+description = "Check the dependencies' licenses, advisories and sources"
+run = "cargo deny check"

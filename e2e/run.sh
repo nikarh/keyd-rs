@@ -3,11 +3,13 @@
 # read-only view of the host's files, with /etc, /tmp and /run writable in memory only, and the VM is gone when
 # its test ends. Nothing privileged runs on the host.
 #
-# Each test gets its own VM and they all run at once (a VM boots in about a second): the tests start daemons
+# Each test gets its own VM (a VM boots in about a second), and they run side by side: the tests start daemons
 # that share a socket path and device names, so in one VM they would have to take turns.
 #
 # Usage: e2e/run.sh [substring of test names]
-# Environment: E2E_KERNEL, a kernel for vng --run (default: the host's); E2E_TIMEOUT, seconds per test (120).
+# Environment: E2E_KERNEL, a kernel for vng --run (default: the host's); E2E_TIMEOUT, seconds per test (120);
+# E2E_JOBS, how many VMs at once (half the CPUs: the comparisons play timeouts of tens of milliseconds, which an
+# overloaded host would stretch differently for each daemon).
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -50,11 +52,15 @@ grep -q '^test result: ok\. 1 passed' '$out'/"\$1".log || status=1
 echo \$status >'$out'/"\$1".status
 GUEST
 
-for t in $tests; do
-    vng --run ${E2E_KERNEL:-} --user root --cpus 2 --memory 512M --rwdir "$out" \
-        -e "sh '$guest_script' '$t'" >"$out/$t.vm.log" 2>&1 </dev/null &
-done
-wait
+jobs=${E2E_JOBS:-$(($(nproc) / 2))}
+[ "$jobs" -ge 1 ] || jobs=1
+export E2E_KERNEL guest_script out
+E2E_KERNEL=${E2E_KERNEL:-}
+# shellcheck disable=SC2016
+printf '%s\n' $tests | xargs -P "$jobs" -I '{}' sh -c '
+    vng --run $E2E_KERNEL --user root --cpus 2 --memory 512M --rwdir "$out" \
+        -e "sh '"'"'$guest_script'"'"' {}" >"$out/{}.vm.log" 2>&1 </dev/null
+' || true
 
 failed=0
 for t in $tests; do
