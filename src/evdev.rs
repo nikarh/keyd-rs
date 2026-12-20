@@ -354,12 +354,12 @@ impl Device {
     /// Which events reach this file (`EVIOCSMASK`, Linux 4.4), so that the daemon isn't woken for those it
     /// ignores. Fails on older kernels, where all events keep coming.
     pub fn set_filter(&mut self, filter: Filter) -> io::Result<()> {
-        const fn bit(n: u16) -> u32 {
+        const fn bit(n: u16) -> libc::c_ulong {
             1 << n
         }
 
-        let (types, rel): (u32, u16) = match filter {
-            Filter::All => (u32::MAX, u16::MAX),
+        let (types, rel): (libc::c_ulong, libc::c_ulong) = match filter {
+            Filter::All => (libc::c_ulong::MAX, libc::c_ulong::MAX),
             Filter::LedOnly => (bit(EV_LED), 0),
             Filter::Keys => (bit(EV_KEY), 0),
             Filter::KeysAndWheels => (
@@ -368,8 +368,8 @@ impl Device {
             ),
         };
 
-        sys::set_event_mask(&self.fd, EV_REL.into(), &rel.to_le_bytes())?;
-        sys::set_event_mask(&self.fd, 0, &types.to_le_bytes())?;
+        sys::set_event_mask(&self.fd, EV_REL.into(), rel)?;
+        sys::set_event_mask(&self.fd, 0, types)?;
         // Movement held back by a filter is gone.
         self.conv.reset();
         Ok(())

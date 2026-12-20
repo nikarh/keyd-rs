@@ -214,6 +214,14 @@ pub struct Daemon {
     panic: [bool; 3],
 }
 
+/// Sets what a device's file receives. Kernels before 4.4 lack the filters: everything then arrives, and is dealt
+/// with all the same.
+fn set_filter(dev: &mut Device, filter: Filter) {
+    if let Err(e) = dev.set_filter(filter) {
+        crate::debug!(1, "event filter of {}: {e}", dev.path.display());
+    }
+}
+
 fn fatal(what: &str, e: impl std::fmt::Display) -> ! {
     log::die(&format!("{what}: {e}"))
 }
@@ -291,6 +299,10 @@ impl Daemon {
         };
 
         d.reload();
+
+        // rustix finds the vDSO's clock_gettime on its first use (a prctl for the auxiliary vector): now, rather
+        // than with the first key.
+        let _ = now_ns();
 
         // After everything is allocated: the daemon then never waits for memory to be paged in.
         if let Err(e) = rustix::mm::mlockall(
@@ -483,7 +495,7 @@ impl Daemon {
             DevState::Ignored
         };
         if dev.is_virtual {
-            let _ = dev.set_filter(Filter::LedOnly);
+            set_filter(&mut dev, Filter::LedOnly);
         }
 
         self.devices[slot] = Some(Dev {
@@ -534,7 +546,7 @@ impl Daemon {
 
             // From here the stream of key events shows which keys are held: the snapshot takes the key
             // events still queued.
-            let _ = d.dev.set_filter(Filter::Keys);
+            set_filter(&mut d.dev, Filter::Keys);
             if d.dev.key_state(&mut d.tracked).is_err() {
                 d.tracked = [0; KEY_BITS_LEN];
             }
@@ -551,7 +563,7 @@ impl Daemon {
             } else {
                 Filter::Keys
             };
-            let _ = d.dev.set_filter(filter);
+            set_filter(&mut d.dev, filter);
             log::log(&format!(
                 "DEVICE: r{{ignoring}} {}  ({})\n",
                 d.dev.id(),
@@ -601,14 +613,14 @@ impl Daemon {
             } else {
                 Filter::Keys
             };
-            let _ = d.dev.set_filter(filter);
+            set_filter(&mut d.dev, filter);
             return;
         }
 
         d.state = DevState::Grabbed;
         d.dropping = false;
         d.held = [false; 256];
-        let _ = d.dev.set_filter(Filter::All);
+        set_filter(&mut d.dev, Filter::All);
         self.log_match(slot);
     }
 

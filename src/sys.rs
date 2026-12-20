@@ -143,8 +143,11 @@ pub fn ioctl_int(fd: impl AsFd, req: c_ulong, arg: c_int) -> io::Result<()> {
     Ok(())
 }
 
-/// `EVIOCSMASK`: which codes of event type `ty` this file receives (type 0: which event types), as a bitmap.
-pub fn set_event_mask(fd: impl AsFd, ty: u32, codes: &[u8]) -> io::Result<()> {
+/// `EVIOCSMASK`: which codes of event type `ty` this file receives (type 0: which event types), the first
+/// `long` of the bitmap (enough for the types and the relative axes): the kernel takes a bitmap of whole `long`s
+/// only, and fails anything else with `EINVAL`.
+pub fn set_event_mask(fd: impl AsFd, ty: u32, bits: libc::c_ulong) -> io::Result<()> {
+    let codes = bits.to_ne_bytes();
     let mask = InputMask {
         ty,
         codes_size: u32::try_from(codes.len()).unwrap_or(u32::MAX),
