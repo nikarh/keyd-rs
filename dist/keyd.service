@@ -1,0 +1,11 @@
+# keyd-rs as the keyd service, for an install without keyd's package: the binary in /usr/local/bin. With keyd's
+# package installed, override its unit's ExecStart instead (see the README).
+[Unit]
+Description=key remapping daemon (keyd-rs)
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/keyd
+
+[Install]
+WantedBy=multi-user.target

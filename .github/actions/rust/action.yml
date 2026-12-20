@@ -1,0 +1,61 @@
+name: Rust
+description: >-
+  The toolchain of rust-toolchain.toml with every target the workflows build for, and a cache of the build's
+  dependencies. Both are restored in every job but saved only from main: a pull request's copies would crowd main's
+  out of the repository's cache, and every job of main shares the one toolchain.
+inputs:
+  build:
+    description: >-
+      The build cache's key: jobs that build the same targets with the same profile share it (the CI packages and the
+      release's x86_64 glibc build, say), and only they. It names the targets, so that a job that builds others gets
+      a cache of its own.
+    required: true
+  script:
+    description: The script that builds, if any (its hash is part of the key, as what it builds and how can change).
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: toolchain
+      shell: bash
+      run: |
+        channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+        echo "dir=$HOME/.rustup/toolchains/${channel}-x86_64-unknown-linux-gnu" >>"$GITHUB_OUTPUT"
+        echo "key=rustup-${channel}-${ImageOS}-${ImageVersion}-${{ hashFiles('scripts/ci-toolchain.sh') }}" >>"$GITHUB_OUTPUT"
+    - id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ steps.toolchain.outputs.dir }}
+          ~/.rustup/update-hashes
+        key: ${{ steps.toolchain.outputs.key }}
+    - shell: bash
+      run: scripts/ci-toolchain.sh
+    - if: steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ steps.toolchain.outputs.dir }}
+          ~/.rustup/update-hashes
+        key: ${{ steps.toolchain.outputs.key }}
+    # cargo-zigbuild's linker wrappers are in every crate's fingerprint, and their paths change with zig's and
+    # cargo-zigbuild's versions: a cache from other versions would be restored as a full match, rebuilt from scratch
+    # and never saved. So would one without a target the job builds now. The key is those versions (not the rest of
+    # mise.toml, whose other changes leave the builds alone), the targets and the build script.
+    - id: key
+      shell: bash
+      env:
+        BUILD: ${{ inputs.build }}
+        SCRIPT: ${{ inputs.script }}
+      run: |
+        set -euo pipefail
+        zig=$(sed -nE 's/^zig = "([^"]+)".*/\1/p' mise.toml)
+        zigbuild=$(sed -nE 's/^"github:rust-cross\/cargo-zigbuild" = "([^"]+)".*/\1/p' mise.toml)
+        [[ -n $zig && -n $zigbuild ]]
+        key="${BUILD// /-}-zig$zig-zigbuild$zigbuild"
+        [[ -z $SCRIPT ]] || key+="-$(sha256sum "$SCRIPT" | cut -c1-16)"
+        echo "key=$key" >>"$GITHUB_OUTPUT"
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ steps.key.outputs.key }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}

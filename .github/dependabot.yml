@@ -1,0 +1,27 @@
+version: 2
+# Every update waits a week after its release before it's proposed (cooldown): a compromised release of an action or a
+# crate is usually found and pulled within days.
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    rebase-strategy: "auto"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns: ["*"]
+    cooldown:
+      default-days: 7
+  - package-ecosystem: "cargo"
+    directory: "/"
+    rebase-strategy: "auto"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    allow:
+      # Also bump transitive dependencies in Cargo.lock.
+      - dependency-type: "all"
+    groups:
+      cargo-minor-patch:
+        update-types: ["minor", "patch"]
