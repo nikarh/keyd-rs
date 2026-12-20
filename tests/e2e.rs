@@ -1251,3 +1251,50 @@ fn monitor() {
     assert_eq!(outputs[0], outputs[1]);
     assert_eq!(outputs[1].len(), 6, "{:?}", outputs[1]);
 }
+
+/// keyd's client works with keyd-rs's daemon, and keyd-rs's with keyd's: the socket protocol is the same.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn mixed_clients() {
+    let Some(env) = env() else { return };
+    for (daemon, client) in [(&env.rs, &env.c), (&env.c, &env.rs)] {
+        let kb = Fake::keyboard();
+        let mut d = Daemon::start(daemon, "[ids]\n*\n[main]\na = b\n");
+        d.wait_match("e2e keyboard");
+        let quiet = Duration::from_millis(60);
+        let _ = d.output(quiet);
+        let run = |args: &[&str]| {
+            let out = Command::new(client)
+                .args(args)
+                .env("NO_COLOR", "1")
+                .output()
+                .unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).trim_end().to_string(),
+            )
+        };
+
+        assert_eq!(run(&["bind", "a = x"]).0, Some(0));
+        kb.key(KEY_A, true);
+        kb.key(KEY_A, false);
+        assert_eq!(
+            d.output(quiet),
+            ["kbd 1 45 1", "kbd 1 45 0"],
+            "{} <- {}",
+            daemon.display(),
+            client.display()
+        );
+        assert_eq!(
+            run(&["bind", "nolayer.a = x"]),
+            (Some(255), "nolayer is not a valid layer".into())
+        );
+        assert_eq!(run(&["input", "hi"]).0, Some(0));
+        assert_eq!(
+            d.output(quiet),
+            ["kbd 1 35 1", "kbd 1 35 0", "kbd 1 23 1", "kbd 1 23 0"]
+        );
+        assert_eq!(run(&["reload"]).0, Some(0));
+        let _ = d.stop();
+    }
+}
