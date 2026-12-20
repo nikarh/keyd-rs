@@ -1,0 +1,22 @@
+[tools]
+git-cliff = "2.14.2"
+
+[tasks.fmt]
+description = "Format the code"
+run = "cargo fmt"
+
+[tasks.lint]
+description = "Check formatting and run clippy"
+run = ["cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings"]
+
+[tasks.test]
+description = "Run the unit and upstream tests"
+run = "cargo test --locked"
+
+[tasks.check]
+description = "Everything CI checks, except the VM tests"
+depends = ["lint", "test"]
+
+[tasks.tables]
+description = "Regenerate src/tables/ from keyd's sources"
+run = "reference/gen-tables.sh"
