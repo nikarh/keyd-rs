@@ -55,6 +55,20 @@ thread_local! {
     static CLOCK: Cell<i64> = const { Cell::new(1) };
 }
 
+// The layer masks are u32.
+const _: () = assert!(MAX_LAYERS <= 32);
+
+/// The indices of the bits set in `m`, lowest first.
+fn bits(mut m: u32) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        (m != 0).then(|| {
+            let i = m.trailing_zeros();
+            m &= m - 1;
+            i as usize
+        })
+    })
+}
+
 fn get_time() -> i64 {
     CLOCK.with(|c| {
         let t = c.get();
@@ -209,7 +223,16 @@ pub struct Keyboard {
     pending_timeout: PendingTimeout,
     pending_overload: PendingOverload,
 
-    pub layer_state: [LayerState; MAX_LAYERS],
+    layer_state: [LayerState; MAX_LAYERS],
+    /// The layers whose `layer_state` is active, and those with a oneshot depth, as bits: kept in step by
+    /// `sync_layer`, so that the scans of every event visit only those.
+    active_layers: u32,
+    oneshot_layers: u32,
+    /// From the config (`config_changed`): its composite layers, and the layers with chords.
+    composite_layers: u32,
+    chord_layers: u32,
+    /// A bit for each layer of the config.
+    config_layers: u32,
     last_repeatable_action: Descriptor,
     pub scroll: Scroll,
 }
@@ -260,12 +283,19 @@ impl Keyboard {
                 action2: Descriptor::Unbound,
             },
             layer_state: [LayerState::default(); MAX_LAYERS],
+            active_layers: 0,
+            oneshot_layers: 0,
+            composite_layers: 0,
+            chord_layers: 0,
+            config_layers: 0,
             last_repeatable_action: Descriptor::Unbound,
             scroll: Scroll::default(),
         };
 
+        kbd.config_changed();
         kbd.layer_state[0].active = 1;
         kbd.layer_state[0].activation_time = 0;
+        kbd.sync_layer(0);
 
         let mut warning = None;
         if !kbd.config.default_layout.as_bytes().is_empty() {
@@ -279,6 +309,7 @@ impl Keyboard {
                 Some(i) => {
                     kbd.layer_state[i].active = 1;
                     kbd.layer_state[i].activation_time = 1;
+                    kbd.sync_layer(i);
                 }
                 None => {
                     warning = Some(format!(
@@ -300,12 +331,54 @@ impl Keyboard {
 
     /// Applies a binding to this keyboard, or `reset` to go back to its config (keyd's `kbd_eval`).
     pub fn eval(&mut self, exp: &[u8], diag: &mut Diagnostics) -> Result<(), String> {
-        if exp == b"reset" {
+        let r = if exp == b"reset" {
             self.config.clone_from(&self.original);
             Ok(())
         } else {
             self.config.add_entry(exp, diag)
+        };
+        self.config_changed();
+        r
+    }
+
+    /// The masks that come from the config.
+    fn config_changed(&mut self) {
+        self.config_layers = match self.config.layers().len() {
+            n if n >= 32 => u32::MAX,
+            n => (1 << n) - 1,
+        };
+        self.composite_layers = 0;
+        self.chord_layers = 0;
+        for (i, l) in self.config.layers().iter().enumerate() {
+            if l.kind == LayerType::Composite {
+                self.composite_layers |= 1 << i;
+            }
+            if l.nr_chords != 0 {
+                self.chord_layers |= 1 << i;
+            }
         }
+    }
+
+    /// Brings `active_layers` and `oneshot_layers` in step with `layer_state[i]`, after a change to it.
+    fn sync_layer(&mut self, i: usize) {
+        let bit = 1u32 << i;
+        let s = &self.layer_state[i];
+        self.active_layers = if s.active != 0 {
+            self.active_layers | bit
+        } else {
+            self.active_layers & !bit
+        };
+        self.oneshot_layers = if s.oneshot_depth != 0 {
+            self.oneshot_layers | bit
+        } else {
+            self.oneshot_layers & !bit
+        };
+    }
+
+    /// The bits of the layers of the config.
+    #[inline]
+    fn layer_bits(&self) -> u32 {
+        self.config_layers
     }
 
     fn descriptor(&self, idx: u16) -> Descriptor {
@@ -397,11 +470,8 @@ impl Keyboard {
     fn update_mods<O: Output>(&mut self, out: &mut O, excluded: Option<usize>, mut mods: u8) -> u8 {
         let excluded_layer = excluded.and_then(|i| self.config.layers.get(i));
 
-        for (i, layer) in self.config.layers().iter().enumerate() {
-            if self.layer_state[i].active == 0 {
-                continue;
-            }
-
+        for i in bits(self.active_layers & self.layer_bits()) {
+            let layer = &self.config.layers[i];
             let is_excluded = excluded_layer.is_some_and(|ex| {
                 excluded == Some(i)
                     || (ex.kind == LayerType::Composite
@@ -455,11 +525,11 @@ impl Keyboard {
         let mut dl = 0;
         let mut maxts = 0;
 
-        for (i, layer) in self.config.layers().iter().enumerate() {
+        for i in bits(self.active_layers & self.layer_bits()) {
             let state = &self.layer_state[i];
-            let k = layer.keymap[usize::from(code)];
+            let k = self.config.layers[i].keymap[usize::from(code)];
 
-            if state.active != 0 && k != Descriptor::Unbound && state.activation_time >= maxts {
+            if k != Descriptor::Unbound && state.activation_time >= maxts {
                 maxts = state.activation_time;
                 d = k;
                 dl = i;
@@ -468,11 +538,8 @@ impl Keyboard {
 
         // Composite layers whose constituents are all active take precedence.
         let mut max = 0;
-        for (i, layer) in self.config.layers().iter().enumerate() {
-            if layer.kind != LayerType::Composite {
-                continue;
-            }
-
+        for i in bits(self.composite_layers & self.layer_bits()) {
+            let layer = &self.config.layers[i];
             let matches = layer
                 .constituents()
                 .iter()
@@ -516,6 +583,7 @@ impl Keyboard {
         // keyd asserts the layer is active.
         let state = &mut self.layer_state[idx];
         state.active = state.active.saturating_sub(1);
+        self.sync_layer(idx);
         self.layer_change(out, idx, false);
     }
 
@@ -524,6 +592,7 @@ impl Keyboard {
         let state = &mut self.layer_state[idx];
         state.activation_time = get_time();
         state.active = state.active.wrapping_add(1);
+        self.sync_layer(idx);
 
         if let Some(ce) = self.cache_get(code) {
             ce.layer = idx;
@@ -578,12 +647,9 @@ impl Keyboard {
             .get(..self.chord.queue_sz)
             .unwrap_or_default();
 
-        for (idx, layer) in self.config.layers().iter().enumerate() {
+        for idx in bits(self.active_layers & self.chord_layers & self.layer_bits()) {
             let state = &self.layer_state[idx];
-            if state.active == 0 {
-                continue;
-            }
-
+            let layer = &self.config.layers[idx];
             for (i, chord) in layer.chords().iter().enumerate() {
                 let ret = Self::chord_event_match(chord, events);
 
@@ -613,11 +679,12 @@ impl Keyboard {
     }
 
     fn clear_oneshot<O: Output>(&mut self, out: &mut O) {
-        for i in 0..self.config.nr_layers {
+        for i in bits(self.oneshot_layers & self.layer_bits()) {
             while self.layer_state[i].oneshot_depth != 0 {
                 self.deactivate_layer(out, i);
                 self.layer_state[i].oneshot_depth -= 1;
             }
+            self.sync_layer(i);
         }
 
         self.oneshot_latch = false;
@@ -645,6 +712,7 @@ impl Keyboard {
         for i in 1..self.config.nr_layers {
             if self.config.layers[i].kind == LayerType::Layout {
                 self.layer_state[i].active = 0;
+                self.sync_layer(i);
             }
         }
 
@@ -652,6 +720,7 @@ impl Keyboard {
         if idx != 0 {
             self.layer_state[idx].activation_time = 1;
             self.layer_state[idx].active = 1;
+            self.sync_layer(idx);
         }
 
         self.layer_change(out, idx, true);
@@ -917,6 +986,7 @@ impl Keyboard {
                     if self.oneshot_latch {
                         self.layer_state[idx].oneshot_depth =
                             self.layer_state[idx].oneshot_depth.wrapping_add(1);
+                        self.sync_layer(idx);
                         if self.config.oneshot_timeout != 0 {
                             self.oneshot_timeout = time + self.config.oneshot_timeout;
                             self.schedule_timeout(self.oneshot_timeout);
@@ -1014,10 +1084,12 @@ impl Keyboard {
                     } else if self.layer_state[dl].oneshot_depth != 0 {
                         self.deactivate_layer(out, dl);
                         self.layer_state[dl].oneshot_depth -= 1;
+                        self.sync_layer(dl);
 
                         self.activate_layer(out, 0, idx);
                         self.layer_state[idx].oneshot_depth =
                             self.layer_state[idx].oneshot_depth.wrapping_add(1);
+                        self.sync_layer(idx);
                         self.update_mods(out, None, 0);
                     } else {
                         let layers = &self.config.layers;
@@ -1397,30 +1469,34 @@ impl Keyboard {
 
             if code != 0 {
                 let (d, dl) = if pressed {
-                    // Guards against successive presses of the same code: odd hardware, or devices that share
-                    // a config.
-                    if self.cache_get(code).is_some() {
-                        break 'exit;
+                    // One scan for both: an entry for this code guards against successive presses of it (odd
+                    // hardware, or devices that share a config); else the slot cache_set would take, the last
+                    // free one.
+                    let mut free = None;
+                    for (i, c) in self.cache.iter().enumerate() {
+                        if c.code == code {
+                            break 'exit;
+                        } else if c.code == 0 {
+                            free = Some(i);
+                        }
                     }
 
                     let (d, dl) = self.lookup_descriptor(code);
-                    if !self.cache_set(
-                        code,
-                        Some(CacheEntry {
-                            code: 0,
-                            d,
-                            dl,
-                            layer: 0,
-                        }),
-                    ) {
-                        break 'exit;
-                    }
-                    (d, dl)
-                } else {
-                    let Some(ce) = self.cache_get(code).copied() else {
+                    let Some(slot) = free else {
                         break 'exit;
                     };
-                    self.cache_set(code, None);
+                    self.cache[slot] = CacheEntry {
+                        code,
+                        d,
+                        dl,
+                        layer: 0,
+                    };
+                    (d, dl)
+                } else {
+                    let Some(ce) = self.cache.iter_mut().find(|c| c.code == code) else {
+                        break 'exit;
+                    };
+                    ce.code = 0;
                     (ce.d, ce.dl)
                 };
 
