@@ -13,6 +13,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 dest=${KEYD_REFERENCE_DIR:-$here/../target/reference}
 tree=$dest/keyd-$version
 
+# Tests and builds run side by side: one downloads and patches, the others wait for it and find it done.
+mkdir -p "$dest"
+exec 9>"$dest/.fetch.lock"
+flock 9
+
 if [ ! -f "$tree/.patched" ]; then
     mkdir -p "$dest"
     tarball=$dest/keyd-$version.tar.gz
