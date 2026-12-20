@@ -38,6 +38,45 @@ like this. keyd-rs is written so that they cannot: it has no unsafe code outside
 
 It is also faster: see [Performance](#performance).
 
+## Install
+
+Each release has the `keyd` binary for x86_64 and aarch64, in two builds: `-linux-gnu`, linked against glibc 2.28
+or later, and `-linux-musl`, static, for any Linux. The archive also has a systemd unit, this README and the
+licenses. `latest` is the newest build of `main`, rebuilt on every change.
+
+With keyd's package installed (it brings the layouts, `keyd.compose`, `keyd-application-mapper` and the unit), put
+keyd-rs next to it and point the service at it:
+
+```sh
+curl -fL https://github.com/nikarh/keyd-rs/releases/latest/download/keyd-rs-x86_64-linux-gnu.tar.gz | tar xz keyd
+sudo install -m 0755 keyd /usr/local/bin/keyd
+sudo mkdir -p /etc/systemd/system/keyd.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/keyd\n' |
+    sudo tee /etc/systemd/system/keyd.service.d/keyd-rs.conf
+sudo systemctl daemon-reload && sudo systemctl restart keyd
+```
+
+Without it, also install the unit from the archive: `sudo install -m 0644 keyd.service /etc/systemd/system/`, then
+`sudo systemctl enable --now keyd`. Either way, the configs stay in `/etc/keyd`.
+
+### Verify downloads
+
+`SHA256SUMS` lists the checksums of a release's files and `SHA256SUMS.asc` is its signature, by the key in
+[docs/signing-key.asc](docs/signing-key.asc) (ed25519, `5A16 F6F6 1E6E B3F2 46ED  402A BB3B DC0E 1ACA 5B9C`, expires
+2029-12-19):
+
+```sh
+base=https://github.com/nikarh/keyd-rs/releases/latest/download
+curl -fLO "$base/keyd-rs-x86_64-linux-gnu.tar.gz" -fLO "$base/SHA256SUMS" -fLO "$base/SHA256SUMS.asc"
+curl -fL https://raw.githubusercontent.com/nikarh/keyd-rs/main/docs/signing-key.asc | gpg --import
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Each archive also has its SBOM next to it (`<archive>.spdx.json`), and GitHub attestations of where it was built
+and of what: `gh attestation verify keyd-rs-x86_64-linux-gnu.tar.gz -R nikarh/keyd-rs`. The binary carries the list
+of crates it is built from, for `cargo audit bin`.
+
 ## Compatibility
 
 The config format is keyd 2.6.0's, parsed by a port of keyd's own parser, with its quirks. The tests check this
@@ -124,7 +163,8 @@ from a key to its output in a VM, which mostly measures the VM's scheduling.
 
 ```sh
 mise run check   # fmt, clippy, unit, upstream and differential tests
-mise run e2e     # the VM tests (needs virtme-ng, QEMU and KVM); mise run e2e -- <name> for some
+mise run e2e     # the VM tests (needs virtme-ng, QEMU and KVM); mise run e2e <name> for some
+mise run e2e:musl  # the same against the static musl build, as released
 mise run bench   # BENCH_PROFILE=1 for where the instructions go
 mise run deny    # licenses and advisories of the dependencies
 ```

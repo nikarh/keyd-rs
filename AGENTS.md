@@ -4,7 +4,8 @@ command line may differ.
 
 When adding dependencies to the project don't edit files - use package managers to always get the latest version.
 Commit your changes. Use conventional commits. Split logical changes to individual commits.
-Before committing run `mise run check` (fmt, clippy, tests).
+Before committing run `mise run check` (fmt, clippy, tests, action pins, dependency audit). Changes reach `main`
+through pull requests; `docs/releasing.md` describes the release workflows.
 
 ## Compatibility is checked, not assumed
 
@@ -31,7 +32,18 @@ differential tests passing with many cases: `DIFF_CASES=20000 cargo test --relea
 ## Privileged tests
 
 Anything that needs root (uinput, grabbing devices, the real socket) runs only in the disposable VMs of `e2e/`
-(`mise run e2e`), never on the host.
+(`mise run e2e`, and `mise run e2e:musl` for the static build), never on the host. CI runs them against both release
+builds.
+
+## Release builds
+
+Releases ship a glibc build (2.28 and later) and a static musl build. Both must pass the e2e tests:
+
+- musl's libc stubs some calls (`sched_setscheduler`, posix_spawn's scheduler attributes return ENOSYS). Make the
+  system call itself where libc only wraps it, and check musl's source (zig ships it) before relying on a libc
+  function.
+- The musl build keeps musl's allocator, not mimalloc: the daemon allocates only while it loads configs, and
+  `mlockall` would make mimalloc's reserved 1 GiB arena resident (the daemon is OOM-killed in the e2e VMs).
 
 Commit messages, code, tests and docs describe bugs and their fixes in general terms: what goes wrong, under which
 conditions, and what changed.
