@@ -158,13 +158,26 @@ pub fn set_event_mask(fd: impl AsFd, ty: u32, bits: libc::c_ulong) -> io::Result
     Ok(())
 }
 
-/// Runs the scheduler policy `SCHED_FIFO` at `priority` for the whole process.
+/// Runs the calling thread at the scheduler policy `SCHED_FIFO` and `priority`, with `SCHED_RESET_ON_FORK`: the
+/// kernel gives every process and thread it starts the normal policy back, so `command()`s don't run in real time.
+///
+/// The system call itself, not libc's wrapper: musl's `sched_setscheduler` is a stub that fails with ENOSYS (the
+/// call sets a thread's policy, not a process's, as POSIX would have it). glibc's wrapper is this same call.
 pub fn set_fifo_scheduler(priority: c_int) -> io::Result<()> {
-    let param = libc::sched_param {
-        sched_priority: priority,
+    // The kernel's struct sched_param is this one int; libc's may be larger (musl's is).
+    let param: c_int = priority;
+    // SAFETY: plain syscall; the kernel reads one int from the pointer, which `param` holds for the call.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setscheduler,
+            0,
+            libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK,
+            &raw const param,
+        )
     };
-    // SAFETY: plain syscall with a valid pointer.
-    check(unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &raw const param) })?;
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -197,8 +210,8 @@ fn check_errno(ret: c_int) -> io::Result<()> {
 }
 
 /// Starts `/bin/sh -c <cmd>` with the daemon's environment and stdin, stdout and stderr on `/dev/null`, as keyd
-/// does, but with the default scheduler policy and default signal dispositions: keyd's commands inherit its
-/// real-time priority and its ignored SIGPIPE. Every other descriptor of the daemon is close-on-exec. The child
+/// does, but with the default scheduler policy (the daemon's `SCHED_RESET_ON_FORK`, see `set_fifo_scheduler`) and
+/// default signal dispositions: keyd's commands inherit its real-time priority and its ignored SIGPIPE. Every other descriptor of the daemon is close-on-exec. The child
 /// is not waited for: the daemon ignores SIGCHLD, so the kernel reaps it.
 pub fn spawn_shell(cmd: &CStr) -> io::Result<()> {
     const SH: &CStr = c"/bin/sh";
@@ -233,18 +246,8 @@ pub fn spawn_shell(cmd: &CStr) -> io::Result<()> {
             &raw mut s.attr,
             &raw const none,
         ))?;
-        check_errno(libc::posix_spawnattr_setschedpolicy(
-            &raw mut s.attr,
-            libc::SCHED_OTHER,
-        ))?;
-        let param = libc::sched_param { sched_priority: 0 };
-        check_errno(libc::posix_spawnattr_setschedparam(
-            &raw mut s.attr,
-            &raw const param,
-        ))?;
-        let flags = libc::POSIX_SPAWN_SETSIGDEF
-            | libc::POSIX_SPAWN_SETSIGMASK
-            | libc::POSIX_SPAWN_SETSCHEDULER;
+        // Not POSIX_SPAWN_SETSCHEDULER: musl refuses it (ENOSYS), and the kernel resets the policy anyway.
+        let flags = libc::POSIX_SPAWN_SETSIGDEF | libc::POSIX_SPAWN_SETSIGMASK;
         check_errno(libc::posix_spawnattr_setflags(
             &raw mut s.attr,
             flags.try_into().unwrap_or(0),

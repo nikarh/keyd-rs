@@ -710,6 +710,67 @@ fn panic_sequence() {
     }
 }
 
+/// The scheduler policy of a process, from `/proc/<pid>/stat` (field 41; the name before it may hold spaces).
+fn sched_policy(stat: &str) -> u32 {
+    let after_name = &stat[stat.rfind(')').expect("a stat line") + 2..];
+    after_name
+        .split(' ')
+        .nth(41 - 3)
+        .expect("field 41")
+        .parse()
+        .expect("a policy")
+}
+
+/// keyd-rs runs at `SCHED_FIFO`, but what `command()` starts gets the normal policy and SIGPIPE back, as on the
+/// static musl build too, where libc can't set either (its `sched_setscheduler` and `posix_spawn`'s scheduler
+/// attributes are stubs). keyd's commands inherit both, so only keyd-rs is checked.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn command_scheduling_and_signals() {
+    let Some(env) = env() else { return };
+    let out = Path::new("/run/e2e/command.out");
+    let _ = std::fs::remove_file(out);
+    let kb = Fake::keyboard();
+    let mut d = Daemon::start(
+        &env.rs,
+        "[ids]\n*\n[main]\n3 = command(grep -h -e ^SigIgn -e ^Name /proc/self/status > /run/e2e/command.tmp; \
+         cat /proc/self/stat >> /run/e2e/command.tmp; mv /run/e2e/command.tmp /run/e2e/command.out)\n",
+    );
+    d.wait_match("e2e keyboard");
+    let daemon_stat = std::fs::read_to_string(format!("/proc/{}/stat", d.child.0.id())).unwrap();
+    assert_eq!(
+        sched_policy(&daemon_stat),
+        1,
+        "the daemon is not SCHED_FIFO: {daemon_stat}"
+    );
+
+    kb.key(KEY_3, true);
+    kb.key(KEY_3, false);
+    let text = wait_for("the command's output", Duration::from_secs(5), || {
+        std::fs::read_to_string(out).ok()
+    });
+    let _ = d.stop();
+    let stat = text
+        .lines()
+        .find(|l| l.contains(") "))
+        .expect("cat's stat line");
+    assert_eq!(
+        sched_policy(stat),
+        0,
+        "the command is not SCHED_OTHER:\n{text}"
+    );
+    let ignored = text
+        .lines()
+        .find_map(|l| l.strip_prefix("SigIgn:"))
+        .expect("SigIgn")
+        .trim();
+    assert_eq!(
+        u64::from_str_radix(ignored, 16).unwrap(),
+        0,
+        "the command ignores signals:\n{text}"
+    );
+}
+
 /// LEDs set on the virtual keyboard reach the keyboards it stands for, and `layer_indicator` lights capslock.
 #[test]
 #[ignore = "runs as root in a VM: mise run e2e"]
