@@ -40,13 +40,10 @@ fn request(socket: &Path, ty: i32, data: &[u8], timeout: u32) -> bool {
 
     let reply = match ipc::request(socket, &Message::new(ty, timeout, data)) {
         Ok(r) => r,
-        Err(e) => {
-            let _ = e;
-            log::die(&format!(
-                "failed to connect to \"{}\", make sure the daemon is running and you have permission to access the socket",
-                socket.display()
-            ));
-        }
+        Err(e) => log::die(&format!(
+            "failed to connect to \"{}\", make sure the daemon is running and you have permission to access the socket ({e})",
+            socket.display()
+        )),
     };
 
     if reply.sz() > 0 {
@@ -144,12 +141,12 @@ fn list_keys() -> ExitCode {
 fn listen(socket: &Path) -> ExitCode {
     use rustix::event::{PollFd, PollFlags, poll};
 
-    let Ok(con) = ipc::connect(socket) else {
+    let con = ipc::connect(socket).unwrap_or_else(|e| {
         log::die(&format!(
-            "failed to connect to \"{}\", make sure the daemon is running and you have permission to access the socket",
+            "failed to connect to \"{}\", make sure the daemon is running and you have permission to access the socket ({e})",
             socket.display()
-        ));
-    };
+        ))
+    });
     if ipc::write_all(&con, &Message::new(ipc::LAYER_LISTEN, 0, b"").0).is_err() {
         return ExitCode::from(255);
     }
