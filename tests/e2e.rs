@@ -1027,3 +1027,100 @@ q = '
     assert!(events > 100, "{events} events out");
     assert_eq!(after - before, 0, "the daemon allocated");
 }
+
+/// The system calls a process makes while `f` runs, by name, from strace.
+fn syscalls_during(pid: u32, f: impl FnOnce()) -> Vec<(String, u32)> {
+    let file = "/run/e2e/strace";
+    let _ = std::fs::remove_file(file);
+    let strace = Running(
+        Command::new("strace")
+            .args(["-f", "-c", "-S", "calls", "-o", file, "-p"])
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("strace"),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    f();
+    std::thread::sleep(Duration::from_millis(100));
+    // strace writes its summary when interrupted.
+    let _ = rustix::process::kill_process(
+        rustix::process::Pid::from_child(&strace.0),
+        rustix::process::Signal::INT,
+    );
+    drop(strace);
+
+    // "% time  seconds  usecs/call  calls  [errors]  syscall" rows, then a total.
+    std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let calls = f.get(3)?.parse::<u32>().ok()?;
+            (f.len() >= 5).then(|| (f[f.len() - 1].to_string(), calls))
+        })
+        .collect()
+}
+
+fn total(rows: &[(String, u32)]) -> u32 {
+    rows.iter().find(|r| r.0 == "total").map_or(0, |r| r.1)
+}
+
+/// The system calls each daemon makes for a key event (200 taps of a remapped key), and for the movements of
+/// a mouse that no config takes; keyd-rs makes one wait, one read and one write a key, and nothing for the
+/// mouse, whose movements the kernel keeps from it.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn syscalls() {
+    let Some(env) = env() else { return };
+    let mut report = String::new();
+    let taps = 200u32;
+    let events = f64::from(taps * 2);
+    for bin in [&env.c, &env.rs] {
+        let kb = Fake::keyboard();
+        let mouse = Fake::mouse();
+        let mut d = Daemon::start(bin, "[ids]\n*\n[main]\na = b\n");
+        d.wait_match("e2e keyboard");
+        d.wait_log("(e2e mouse)");
+        let pid = d.child.0.id();
+
+        let keys = syscalls_during(pid, || {
+            for _ in 0..taps {
+                kb.key(KEY_A, true);
+                std::thread::sleep(Duration::from_millis(1));
+                kb.key(KEY_A, false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let moves = syscalls_during(pid, || {
+            for i in 0..400 {
+                mouse.emit(EV_REL, REL_X, if i % 2 == 0 { 3 } else { -3 });
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        });
+
+        let breakdown = keys
+            .iter()
+            .filter(|r| r.0 != "total")
+            .map(|r| format!("{} {:.1}", r.0, f64::from(r.1) / events))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            report,
+            "{}: {:.1} system calls per key event ({breakdown}); {} for 400 movements of an ignored mouse",
+            bin.display(),
+            f64::from(total(&keys)) / events,
+            total(&moves)
+        );
+        if *bin == env.rs {
+            assert_eq!(f64::from(total(&keys)), events * 3.0, "{keys:?}");
+            assert_eq!(total(&moves), 0, "{moves:?}");
+        }
+        let _ = d.stop();
+    }
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), report.as_bytes());
+    if let Some(dir) = std::env::var_os("KEYD_E2E_OUT") {
+        std::fs::write(Path::new(&dir).join("syscalls.report"), report).unwrap();
+    }
+}
