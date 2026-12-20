@@ -1199,3 +1199,44 @@ fn dropped_events() {
     assert!(held.iter().all(|&b| b == 0), "keys held: {held:?}");
     let _ = d.stop();
 }
+
+/// `keyd monitor` prints the same key events, under the same device ids, as keyd's.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn monitor() {
+    let Some(env) = env() else { return };
+    let kb = Fake::keyboard();
+    let mut outputs = Vec::new();
+    for bin in [&env.c, &env.rs] {
+        let mut m = Command::new(bin)
+            .arg("monitor")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        for k in [KEY_A, KEY_CAPSLOCK, KEY_1] {
+            kb.key(k, true);
+            kb.key(k, false);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_child(&m),
+            rustix::process::Signal::TERM,
+        );
+        let _ = m.wait();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut m.stdout.take().unwrap(), &mut text).unwrap();
+        // The devices are listed in directory order, which can differ: the key events only.
+        let keys: Vec<String> = text
+            .lines()
+            .filter(|l| l.starts_with("e2e keyboard\t"))
+            .map(String::from)
+            .collect();
+        assert!(text.contains("device added: "), "{text}");
+        outputs.push(keys);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(outputs[1].len(), 6, "{:?}", outputs[1]);
+}

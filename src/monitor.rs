@@ -143,15 +143,13 @@ impl Monitor {
                 let name = KEYCODE_TABLE[usize::from(code)]
                     .name
                     .map_or("(null)".into(), String::from_utf8_lossy);
-                log::write_raw(
-                    format!(
-                        "{}\t{}\t{name} {}\n",
-                        String::from_utf8_lossy(dev.name()),
-                        dev.id(),
-                        if pressed != 0 { "down" } else { "up" }
-                    )
-                    .as_bytes(),
-                );
+                // Through the markup, as keyd does: a name can hold some.
+                log::log(&format!(
+                    "{}\t{}\t{name} {}\n",
+                    String::from_utf8_lossy(dev.name()),
+                    dev.id(),
+                    if pressed != 0 { "down" } else { "up" }
+                ));
                 self.last_time = Some(now);
             }
 
