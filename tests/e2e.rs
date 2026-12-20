@@ -24,6 +24,43 @@ use rustix::fs::{Mode, OFlags};
 /// One daemon at a time: they share the socket, `/etc/keyd` and the virtual devices' names.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// Counts the allocations of the threads that ask for it: the daemon's in `no_allocations`.
+struct Counting;
+
+static ALLOCATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// SAFETY: passes everything on to the system allocator; only counts.
+#[allow(unsafe_code)]
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if COUNTED.with(std::cell::Cell::get) {
+            ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: the caller's contract, passed on.
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        if COUNTED.with(std::cell::Cell::get) {
+            ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: the caller's contract, passed on.
+        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
 const KEY_ESC: u16 = 1;
 const KEY_1: u16 = 2;
 const KEY_2: u16 = 3;
@@ -806,4 +843,187 @@ fn latency() {
     if let Some(dir) = std::env::var_os("KEYD_E2E_OUT") {
         std::fs::write(Path::new(&dir).join("latency.report"), report).unwrap();
     }
+}
+
+/// The daemon allocates nothing once running, whatever the keys do: it runs here, in this process, on a thread
+/// whose allocations are counted, while a scenario that reaches every kind of action plays.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+#[allow(clippy::too_many_lines)]
+fn no_allocations() {
+    let Some(_env) = env() else { return };
+    let kb = Fake::keyboard();
+    let mouse = Fake::mouse();
+
+    let dir = Path::new("/run/e2e/alloc");
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("test.conf"),
+        "[ids]
+*
+1234:9abc
+
+[global]
+layer_indicator = 1
+chord_timeout = 30
+macro_repeat_timeout = 50
+
+[main]
+capslock = overload(nav, esc)
+a = b
+s = macro(h e l l o 5ms C-a)
+d = oneshot(shift)
+f = layer(nav)
+g = toggle(nav)
+j = timeout(k, 20, l)
+h = lettermod(nav, h, 20, 40)
+k+l = esc
+1 = leftmouse
+2 = scrollup
+3 = command(true)
+4 = swap(nav)
+5 = scrollt(2)
+0 = scroll(3)
+6 = setlayout(dvorak)
+7 = clear()
+8 = overloadt(nav, x, 20)
+9 = M-tab
+
+[nav]
+h = left
+s = macro2(10, 5, C-c)
+x = é
+
+[dvorak:layout]
+q = '
+",
+    )
+    .unwrap();
+
+    std::thread::spawn(|| {
+        let paths = keyd::daemon::Paths {
+            config_dir: "/run/e2e/alloc".into(),
+            socket: "/run/e2e/alloc.sock".into(),
+            ..keyd::daemon::Paths::default()
+        };
+        let daemon = keyd::daemon::Daemon::new(paths);
+        COUNTED.with(|c| c.set(true));
+        daemon.run();
+    });
+
+    let open = |name| {
+        wait_for(name, Duration::from_secs(5), || {
+            let p = evdev_named(name)?;
+            rustix::fs::open(
+                &p,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()
+        })
+    };
+    let vkbd = open("keyd virtual keyboard");
+    // What comes out, counted as it comes: the device's queue holds only so much.
+    let out = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let start_counting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Taken once `a` comes out as `b`.
+    wait_for("the keyboard to be taken", Duration::from_secs(5), || {
+        kb.key(KEY_A, true);
+        kb.key(KEY_A, false);
+        std::thread::sleep(Duration::from_millis(10));
+        let mut b = [0u8; EVENT_SIZE * 64];
+        let n = rustix::io::read(&vkbd, &mut b).unwrap_or(0);
+        b[..n]
+            .as_chunks::<EVENT_SIZE>()
+            .0
+            .iter()
+            .any(|e| Event::from_bytes(e).code == 48)
+            .then_some(())
+    });
+
+    // A listener: layer changes are written to it.
+    let listener = keyd::ipc::connect(Path::new("/run/e2e/alloc.sock")).unwrap();
+    keyd::ipc::write_all(
+        &listener,
+        &keyd::ipc::Message::new(keyd::ipc::LAYER_LISTEN, 0, b"").0,
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+
+    {
+        let (vkbd, out, start) = (vkbd, out.clone(), start_counting.clone());
+        std::thread::spawn(move || {
+            let mut b = [0u8; EVENT_SIZE * 64];
+            let mut fds = [rustix::event::PollFd::new(
+                &vkbd,
+                rustix::event::PollFlags::IN,
+            )];
+            loop {
+                let _ = rustix::event::poll(&mut fds, None);
+                if let Ok(n) = rustix::io::read(&vkbd, &mut b)
+                    && start.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    out.fetch_add(n / EVENT_SIZE, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    start_counting.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let before = ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed);
+    let tap = |k| {
+        kb.key(k, true);
+        kb.key(k, false);
+    };
+    let ms = |n| std::thread::sleep(Duration::from_millis(n));
+    for _ in 0..3 {
+        for k in [
+            KEY_A, KEY_S, KEY_D, KEY_X, KEY_G, KEY_H, KEY_G, KEY_J, KEY_K, KEY_L, KEY_1, KEY_2,
+            KEY_3,
+        ] {
+            tap(k);
+        }
+        ms(60);
+        kb.key(KEY_CAPSLOCK, true);
+        tap(KEY_H);
+        tap(KEY_S);
+        tap(KEY_X);
+        kb.key(KEY_CAPSLOCK, false);
+        kb.key(KEY_J, true);
+        ms(40);
+        kb.key(KEY_J, false);
+        kb.key(KEY_K, true);
+        kb.key(KEY_L, true);
+        kb.key(KEY_K, false);
+        kb.key(KEY_L, false);
+        kb.key(KEY_H, true);
+        ms(60);
+        kb.key(KEY_H, false);
+        for k in [4, 5, 6, 7, 8, 9, 10, 11] {
+            tap(k);
+        }
+        mouse.emit(EV_REL, REL_X, 5);
+        mouse.emit(EV_REL, REL_Y, -3);
+        mouse.emit(EV_REL, REL_WHEEL, 1);
+        mouse.emit(EV_KEY, BTN_LEFT, 1);
+        mouse.emit(EV_KEY, BTN_LEFT, 0);
+        tap(6);
+        mouse.emit(EV_REL, REL_Y, 7);
+        tap(6);
+        // A held key, repeated by the virtual keyboard's autorepeat, and the macro's repeat.
+        kb.key(KEY_CAPSLOCK, true);
+        kb.key(KEY_S, true);
+        ms(120);
+        kb.key(KEY_S, false);
+        kb.key(KEY_CAPSLOCK, false);
+        tap(9);
+        ms(60);
+    }
+    ms(100);
+    let after = ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed);
+
+    // The scenario did reach the daemon: its output is there.
+    let events = out.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(events > 100, "{events} events out");
+    assert_eq!(after - before, 0, "the daemon allocated");
 }
