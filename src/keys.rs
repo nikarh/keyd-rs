@@ -128,7 +128,7 @@ pub fn unicode_lookup_index(codepoint: u32) -> Option<u16> {
         .map(|&(_, idx)| idx)
 }
 
-/// The keys that type the codepoint at `idx` through keyd's XCompose file: cancel, then the index in base 36.
+/// The keys that type the codepoint at `idx` through keyd's `XCompose` file: cancel, then the index in base 36.
 #[must_use]
 pub fn unicode_sequence(idx: u16) -> [u8; 4] {
     const CHARS: [u8; 36] = [

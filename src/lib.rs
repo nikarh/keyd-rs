@@ -5,6 +5,7 @@ pub mod config;
 pub mod ini;
 pub mod keyboard;
 pub mod keys;
+pub mod log;
 pub mod macros;
 pub mod strutil;
 pub mod tables;

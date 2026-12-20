@@ -2,6 +2,13 @@
 name = "keyd-rs"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
+description = "A drop-in replacement for keyd, the key remapping daemon, in Rust"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nikarh/keyd-rs"
+readme = "README.md"
+keywords = ["keyboard", "remapping", "evdev", "uinput", "keyd"]
+categories = ["command-line-utilities", "os::linux-apis"]
 
 [dependencies]
 libc = "0.2.192"

@@ -402,16 +402,11 @@ impl Keyboard {
                 continue;
             }
 
-            let mut is_excluded = false;
-            if let Some(ex) = excluded_layer {
-                if excluded == Some(i) {
-                    is_excluded = true;
-                } else if ex.kind == LayerType::Composite
-                    && ex.constituents().iter().any(|&c| usize::from(c) == i)
-                {
-                    is_excluded = true;
-                }
-            }
+            let is_excluded = excluded_layer.is_some_and(|ex| {
+                excluded == Some(i)
+                    || (ex.kind == LayerType::Composite
+                        && ex.constituents().iter().any(|&c| usize::from(c) == i))
+            });
 
             if !is_excluded {
                 mods |= layer.mods;
@@ -438,6 +433,7 @@ impl Keyboard {
             self.send_key(out, code, false);
         } else {
             self.update_mods(out, Some(dl), 0);
+            // keyd sleeps (2^32 - n) µs for a negative value, freezing for over an hour: take it as 0.
             let timeout = u64::try_from(self.config.macro_sequence_timeout).unwrap_or(0);
             let Self { config, keys, .. } = self;
             if let Some(m) = config.macros.get(usize::from(idx)) {

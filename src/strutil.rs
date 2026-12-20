@@ -18,7 +18,7 @@ pub const fn is_space(c: u8) -> bool {
 /// glibc's `atoi`: `(int)strtol(s, NULL, 10)`. Leading whitespace, an optional sign, then digits; a value out of
 /// range saturates to the bounds of `long` before the conversion to `int` keeps its low 32 bits.
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation, clippy::many_single_char_names)]
 pub fn atoi(s: &[u8]) -> i32 {
     let s = cstr(s);
     let mut i = s.iter().take_while(|&&c| is_space(c)).count();

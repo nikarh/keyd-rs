@@ -256,6 +256,8 @@ pub struct Location {
 pub struct Warning {
     pub location: Option<Location>,
     pub message: String,
+    /// Whether the message has color markup (`b{...}`) to apply.
+    pub markup: bool,
 }
 
 /// Collects warnings and knows where the text being parsed comes from (keyd's `current_file` and `current_line`).
@@ -270,6 +272,16 @@ impl Diagnostics {
         self.warnings.push(Warning {
             location: self.location.clone(),
             message: message.into(),
+            markup: false,
+        });
+    }
+
+    /// A warning with color markup in it.
+    pub fn warn_markup(&mut self, message: impl Into<String>) {
+        self.warnings.push(Warning {
+            location: self.location.clone(),
+            message: message.into(),
+            markup: true,
         });
     }
 }
@@ -1115,10 +1127,7 @@ impl Config {
                 n += 1;
             }
 
-            if n == 0 {
-                return Err(format!("{} is not a valid chord", lossy(key)));
-            }
-
+            // keyd takes a key of only `+` as a chord of no keys: it never fires, and it replaces the first chord.
             let layer = &mut self.layers[idx];
             let wanted = keys.get(..n).unwrap_or_default();
             let nr_chords = layer.nr_chords;
@@ -1179,6 +1188,7 @@ impl Config {
     }
 
     /// Parses an action (keyd's `parse_descriptor`): a key sequence, `command(...)`, a macro, or a function.
+    #[allow(clippy::too_many_lines)] // One function in keyd, kept as one to compare.
     fn parse_descriptor(&mut self, s: &[u8], diag: &mut Diagnostics) -> Result<Descriptor, String> {
         if s.is_empty() {
             return Ok(Descriptor::Unbound);
@@ -1195,7 +1205,7 @@ impl Config {
             };
 
             if let Some(layer) = layer {
-                diag.warn(format!(
+                diag.warn_markup(format!(
                     "You should use b{{layer({})}} instead of assigning to b{{{}}} directly.",
                     lossy(layer),
                     lossy(key_name(code))
@@ -1404,7 +1414,12 @@ impl Config {
                 if matches!(kind, Arg::KeySequenceDescriptor)
                     && !matches!(desc, Descriptor::KeySequence { .. })
                 {
-                    return Err(format!("{} is not a valid keysequence", lossy(argstr)));
+                    // keyd names the argument after parsing it, which cut a function call short at its `(`.
+                    let shown = match desc {
+                        Descriptor::Command { .. } | Descriptor::Macro { .. } => argstr,
+                        _ => argstr.split(|&c| c == b'(').next().unwrap_or_default(),
+                    };
+                    return Err(format!("{} is not a valid keysequence", lossy(shown)));
                 }
                 self.push_descriptor(desc)
             }
