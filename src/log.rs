@@ -86,11 +86,15 @@ pub fn write_raw(s: &[u8]) {
     let _ = out.flush();
 }
 
-/// A debug message, printed when `KEYD_DEBUG` is at least `level`.
-pub fn debug(level: i32, args: std::fmt::Arguments<'_>) {
-    if self::level() >= level {
-        log(&format!("r{{DEBUG:}} {args}\n"));
-    }
+/// A debug message, printed when `KEYD_DEBUG` is at least the level given. The arguments are only evaluated
+/// then: this costs nothing otherwise, on the hot path too.
+#[macro_export]
+macro_rules! debug {
+    ($level:expr, $($arg:tt)*) => {
+        if $crate::log::level() >= $level {
+            $crate::log::log(&format!("r{{DEBUG:}} {}\n", format_args!($($arg)*)));
+        }
+    };
 }
 
 /// A config warning as keyd prints it: the location in its markup, the message as it is (keyd applies markup only

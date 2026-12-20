@@ -272,6 +272,59 @@ pub fn spawn_shell(cmd: &CStr) -> io::Result<()> {
     Ok(())
 }
 
+/// Blocks `signals` in this thread and returns a file that reads them (`signalfd`), so that they arrive as
+/// events instead of interrupting.
+pub fn signalfd(signals: &[c_int]) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: zeroed is a valid `sigset_t`, initialized by sigemptyset before use.
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: valid pointers.
+    unsafe {
+        libc::sigemptyset(&raw mut set);
+        for &s in signals {
+            libc::sigaddset(&raw mut set, s);
+        }
+        check_errno(libc::pthread_sigmask(
+            libc::SIG_BLOCK,
+            &raw const set,
+            std::ptr::null_mut(),
+        ))?;
+    }
+    // SAFETY: valid pointer; the returned descriptor is new and owned by nobody else.
+    let fd = check(unsafe {
+        libc::signalfd(-1, &raw const set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK)
+    })?;
+    // SAFETY: `fd` was just returned by signalfd.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// The id of the group `name`, through NSS (`getgrnam_r`).
+pub fn group_id(name: &CStr) -> io::Result<Option<u32>> {
+    let mut buf = vec![0 as c_char; 4096];
+    loop {
+        // SAFETY: zeroed is valid for `struct group`, which getgrnam_r fills in.
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: valid pointers; `buf` is as long as said.
+        let ret = unsafe {
+            libc::getgrnam_r(
+                name.as_ptr(),
+                &raw mut grp,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &raw mut result,
+            )
+        };
+        match ret {
+            0 if result.is_null() => return Ok(None),
+            0 => return Ok(Some(grp.gr_gid)),
+            libc::ERANGE if buf.len() < 1 << 20 => buf.resize(buf.len() * 2, 0),
+            e => return Err(io::Error::from_raw_os_error(e)),
+        }
+    }
+}
+
 /// Ignores `SIGCHLD`, so that the kernel reaps the commands the daemon starts, and `SIGPIPE`.
 pub fn ignore_child_and_pipe_signals() -> io::Result<()> {
     for sig in [libc::SIGCHLD, libc::SIGPIPE] {
