@@ -22,16 +22,22 @@ pub const VENDOR: u16 = 0x0FAC;
 pub const KEYBOARD_PRODUCT: u16 = 0x0ADE;
 pub const POINTER_PRODUCT: u16 = 0x1ADE;
 
-/// The bytes of the legacy `struct uinput_user_dev`, which keyd writes to create its devices (for kernels
-/// without `UI_DEV_SETUP`).
-fn user_dev(name: &str, product: u16, absmax: &[(u16, i32)]) -> [u8; UINPUT_USER_DEV_SIZE] {
+/// The bytes of the legacy `struct uinput_user_dev` (bus USB), which keyd writes to create its devices, for
+/// kernels without `UI_DEV_SETUP`.
+#[must_use]
+pub fn user_dev(
+    name: &str,
+    vendor: u16,
+    product: u16,
+    absmax: &[(u16, i32)],
+) -> [u8; UINPUT_USER_DEV_SIZE] {
     let mut b = [0u8; UINPUT_USER_DEV_SIZE];
     let n = name.len().min(UINPUT_MAX_NAME_SIZE - 1);
     b[..n].copy_from_slice(&name.as_bytes()[..n]);
 
     let id = UINPUT_MAX_NAME_SIZE;
     b[id..id + 2].copy_from_slice(&BUS_USB.to_ne_bytes());
-    b[id + 2..id + 4].copy_from_slice(&VENDOR.to_ne_bytes());
+    b[id + 2..id + 4].copy_from_slice(&vendor.to_ne_bytes());
     b[id + 4..id + 6].copy_from_slice(&product.to_ne_bytes());
 
     // After the id (8 bytes) and ff_effects_max (4): absmax[ABS_CNT].
@@ -86,7 +92,10 @@ impl VirtualDevices {
         set(&keyboard, UI_SET_LEDBIT, LED_NUML..=LED_MISC)?;
         // keyd sends `voicecommand` too, but without its bit set the kernel drops it.
         set(&keyboard, UI_SET_KEYBIT, [KEY_ZOOM, KEY_VOICECOMMAND])?;
-        create(&keyboard, &user_dev(KEYBOARD_NAME, KEYBOARD_PRODUCT, &[]))?;
+        create(
+            &keyboard,
+            &user_dev(KEYBOARD_NAME, VENDOR, KEYBOARD_PRODUCT, &[]),
+        )?;
 
         let pointer = open_uinput()?;
         set(&pointer, UI_SET_EVBIT, [EV_REL, EV_ABS, EV_KEY, EV_SYN])?;
@@ -101,6 +110,7 @@ impl VirtualDevices {
             &pointer,
             &user_dev(
                 POINTER_NAME,
+                VENDOR,
                 POINTER_PRODUCT,
                 &[(ABS_X, 1024), (ABS_Y, 1024)],
             ),
@@ -118,6 +128,7 @@ mod tests {
     fn user_dev_layout() {
         let b = user_dev(
             POINTER_NAME,
+            VENDOR,
             POINTER_PRODUCT,
             &[(ABS_X, 1024), (ABS_Y, 1024)],
         );

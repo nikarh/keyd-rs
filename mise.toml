@@ -10,7 +10,7 @@ description = "Check formatting and run clippy"
 run = ["cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings"]
 
 [tasks.test]
-description = "Run the unit and upstream tests"
+description = "Run the unit, upstream and differential tests (the VM tests: e2e)"
 run = "cargo test --locked"
 
 [tasks.check]
@@ -20,3 +20,8 @@ depends = ["lint", "test"]
 [tasks.tables]
 description = "Regenerate src/tables/ from keyd's sources"
 run = "reference/gen-tables.sh"
+
+[tasks.e2e]
+description = "Run the end-to-end tests in throwaway VMs (virtme-ng, KVM), against keyd's own daemon"
+usage = 'arg "[filter]" help="Only the tests whose names contain this"'
+run = "e2e/run.sh {{arg(name='filter', default='')}}"

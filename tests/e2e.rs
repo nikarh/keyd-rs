@@ -1,0 +1,809 @@
+//! End-to-end tests of the daemon, run as root in a throwaway VM by `e2e/run.sh`, never on the host: they create
+//! input devices, write `/etc/keyd` and start daemons. On the host they are ignored, and do nothing if run anyway.
+//!
+//! Most of them play the same scenario against keyd's own daemon (built from the reference sources) and keyd-rs:
+//! a config, keys typed on a virtual keyboard made for the test, commands; and compare what comes out of each
+//! daemon's virtual keyboard and pointer, step by step.
+
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader};
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use keyd::input::{
+    BTN_LEFT, BTN_RIGHT, EV_KEY, EV_LED, EV_REL, EV_SYN, EVENT_SIZE, Event, LED_CAPSL, LED_NUML,
+    REL_WHEEL, REL_X, REL_Y,
+};
+use keyd::sys::{self, UI_DEV_CREATE, UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_LEDBIT, UI_SET_RELBIT};
+use rustix::fs::{Mode, OFlags};
+
+/// One daemon at a time: they share the socket, `/etc/keyd` and the virtual devices' names.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+const KEY_ESC: u16 = 1;
+const KEY_1: u16 = 2;
+const KEY_2: u16 = 3;
+const KEY_3: u16 = 4;
+const KEY_BACKSPACE: u16 = 14;
+const KEY_A: u16 = 30;
+const KEY_S: u16 = 31;
+const KEY_D: u16 = 32;
+const KEY_F: u16 = 33;
+const KEY_G: u16 = 34;
+const KEY_H: u16 = 35;
+const KEY_J: u16 = 36;
+const KEY_K: u16 = 37;
+const KEY_L: u16 = 38;
+const KEY_ENTER: u16 = 28;
+const KEY_C: u16 = 46;
+const KEY_X: u16 = 45;
+const KEY_CAPSLOCK: u16 = 58;
+
+struct Env {
+    rs: PathBuf,
+    c: PathBuf,
+    _guard: MutexGuard<'static, ()>,
+}
+
+fn env() -> Option<Env> {
+    std::env::var_os("KEYD_E2E")?;
+    let guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(Env {
+        rs: std::env::var_os("KEYD_RS_BIN").expect("KEYD_RS_BIN").into(),
+        c: std::env::var_os("KEYD_C_BIN").expect("KEYD_C_BIN").into(),
+        _guard: guard,
+    })
+}
+
+fn wait_for<T>(what: &str, timeout: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(start.elapsed() < timeout, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The event device of the input device named `name`.
+fn evdev_named(name: &str) -> Option<PathBuf> {
+    std::fs::read_dir("/sys/class/input")
+        .ok()?
+        .flatten()
+        .find_map(|e| {
+            let n = e.file_name();
+            let n = n.to_str()?;
+            let dev_name = std::fs::read_to_string(e.path().join("device/name")).ok()?;
+            (n.starts_with("event") && dev_name.trim_end() == name)
+                .then(|| Path::new("/dev/input").join(n))
+        })
+}
+
+/// An input device made for the test through uinput.
+struct Fake {
+    fd: OwnedFd,
+    evdev: PathBuf,
+}
+
+impl Fake {
+    fn new(name: &str, vendor: u16, product: u16, keys: &[u16], rel: &[u16], leds: &[u16]) -> Self {
+        let fd = rustix::fs::open(
+            "/dev/uinput",
+            OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open /dev/uinput");
+        let set = |req, bits: &[u16]| {
+            for &b in bits {
+                sys::ioctl_int(&fd, req, b.into()).expect("uinput ioctl");
+            }
+        };
+        set(UI_SET_EVBIT, &[EV_SYN, EV_KEY]);
+        set(UI_SET_KEYBIT, keys);
+        if !rel.is_empty() {
+            set(UI_SET_EVBIT, &[EV_REL]);
+            set(UI_SET_RELBIT, rel);
+        }
+        if !leds.is_empty() {
+            set(UI_SET_EVBIT, &[EV_LED]);
+            set(UI_SET_LEDBIT, leds);
+        }
+        let dev = keyd::uinput::user_dev(name, vendor, product, &[]);
+        assert_eq!(rustix::io::write(&fd, &dev).unwrap(), dev.len());
+        sys::ioctl_int(&fd, UI_DEV_CREATE, 0).expect("UI_DEV_CREATE");
+        let evdev = wait_for("the test device", Duration::from_secs(2), || {
+            evdev_named(name)
+        });
+        Self { fd, evdev }
+    }
+
+    fn keyboard() -> Self {
+        let keys: Vec<u16> = (1..=248).collect();
+        Self::new(
+            "e2e keyboard",
+            0x1234,
+            0x5678,
+            &keys,
+            &[],
+            &[LED_NUML, LED_CAPSL],
+        )
+    }
+
+    fn mouse() -> Self {
+        Self::new(
+            "e2e mouse",
+            0x1234,
+            0x9abc,
+            &[BTN_LEFT, BTN_RIGHT],
+            &[REL_X, REL_Y, REL_WHEEL],
+            &[],
+        )
+    }
+
+    fn emit(&self, ty: u16, code: u16, value: i32) {
+        let mut b = Vec::new();
+        b.extend_from_slice(&Event { ty, code, value }.to_bytes());
+        b.extend_from_slice(&Event::SYN.to_bytes());
+        keyd::ipc::write_all(&self.fd, &b).unwrap();
+    }
+
+    fn key(&self, code: u16, down: bool) {
+        self.emit(EV_KEY, code, i32::from(down));
+    }
+
+    /// The LED events written to the device, which uinput passes on to its creator.
+    fn leds(&self) -> Vec<(u16, i32)> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; EVENT_SIZE];
+        while let Ok(EVENT_SIZE) = rustix::io::read(&self.fd, &mut buf) {
+            let e = Event::from_bytes(&buf);
+            if e.ty == EV_LED {
+                out.push((e.code, e.value));
+            }
+        }
+        out
+    }
+}
+
+/// A daemon's process, stopped when dropped, by a failed test too, so that the next one can start; and its
+/// virtual devices waited out.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_child(&self.0),
+                rustix::process::Signal::TERM,
+            );
+        }
+        let _ = self.0.wait();
+        let start = Instant::now();
+        while evdev_named("keyd virtual keyboard").is_some()
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// A daemon under test, its log read line by line.
+struct Daemon {
+    bin: PathBuf,
+    child: Running,
+    log: Receiver<String>,
+    seen: Vec<String>,
+    kbd: OwnedFd,
+    ptr: OwnedFd,
+}
+
+fn write_config(config: &str) {
+    let dir = Path::new("/etc/keyd");
+    std::fs::create_dir_all(dir).unwrap();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let _ = std::fs::remove_file(e.path());
+    }
+    std::fs::write(dir.join("test.conf"), config).unwrap();
+}
+
+impl Daemon {
+    fn start(bin: &Path, config: &str) -> Self {
+        write_config(config);
+        let _ = std::fs::remove_file("/tmp/e2e-command");
+
+        let mut child = Command::new(bin)
+            .env("NO_COLOR", "1")
+            .env_remove("KEYD_DEBUG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the daemon");
+
+        let (tx, log) = channel();
+        for r in [
+            Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
+            Box::new(child.stderr.take().unwrap()),
+        ] {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(r).lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let child = Running(child);
+        // The device node appears just after the device in sysfs.
+        let open = |name| {
+            wait_for(name, Duration::from_secs(5), || {
+                let p = evdev_named(name)?;
+                rustix::fs::open(
+                    &p,
+                    OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .ok()
+            })
+        };
+        let kbd = open("keyd virtual keyboard");
+        let ptr = open("keyd virtual pointer");
+
+        let mut d = Self {
+            bin: bin.to_path_buf(),
+            child,
+            log,
+            seen: Vec::new(),
+            kbd,
+            ptr,
+        };
+        d.wait_log("Starting keyd");
+        d
+    }
+
+    /// Waits for a log line containing `pat`, and returns it.
+    fn wait_log(&mut self, pat: &str) -> String {
+        if let Some(l) = self.seen.iter().find(|l| l.contains(pat)) {
+            return l.clone();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.log.recv_timeout(left) {
+                Ok(l) => {
+                    let hit = l.contains(pat);
+                    self.seen.push(l.clone());
+                    if hit {
+                        return l;
+                    }
+                }
+                Err(
+                    std::sync::mpsc::RecvTimeoutError::Timeout
+                    | std::sync::mpsc::RecvTimeoutError::Disconnected,
+                ) => panic!(
+                    "{}: no log line with {pat:?}; log:\n{}",
+                    self.bin.display(),
+                    self.seen.join("\n")
+                ),
+            }
+        }
+    }
+
+    /// The id the daemon logged for a device it took, waiting for it.
+    fn wait_match(&mut self, name: &str) -> String {
+        let l = self.wait_log(&format!("({name})"));
+        assert!(
+            l.contains("match"),
+            "{} did not take {name}: {l}",
+            self.bin.display()
+        );
+        l.split_whitespace().nth(2).unwrap_or_default().to_string()
+    }
+
+    /// keyd's client, run with this daemon's binary.
+    fn client(&self, args: &[&str]) -> String {
+        let out = Command::new(&self.bin)
+            .args(args)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        format!(
+            "exit {} {}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).trim_end()
+        )
+    }
+
+    /// What the virtual devices send until they are quiet for `quiet`, as lines; without repeats, which the kernel
+    /// makes up for keys held long (and which would keep them from being quiet).
+    fn output(&self, quiet: Duration) -> Vec<String> {
+        let start = Instant::now();
+        let mut out = Vec::new();
+        let mut last = Instant::now();
+        let mut buf = [0u8; EVENT_SIZE * 64];
+        loop {
+            for (name, fd) in [("kbd", &self.kbd), ("ptr", &self.ptr)] {
+                while let Ok(n) = rustix::io::read(fd, &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    for b in buf[..n].as_chunks::<EVENT_SIZE>().0 {
+                        let e = Event::from_bytes(b);
+                        if (e.ty == EV_KEY && e.value == 2) || e.ty == EV_SYN {
+                            continue;
+                        }
+                        out.push(format!("{name} {} {} {}", e.ty, e.code, e.value));
+                        last = Instant::now();
+                    }
+                }
+            }
+            if last.elapsed() >= quiet {
+                return out;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{}: output does not stop: {out:?}",
+                self.bin.display()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Stops the daemon; returns its exit status if it had already exited.
+    fn stop(mut self) -> Option<i32> {
+        self.child
+            .0
+            .try_wait()
+            .unwrap()
+            .map(|s| s.code().unwrap_or(-1))
+    }
+}
+
+#[derive(Clone)]
+enum Step {
+    Key(u16, bool),
+    Tap(u16),
+    Sleep(u64),
+    Client(&'static [&'static str]),
+    Mouse(u16, bool),
+    Wheel(i32),
+}
+
+use Step::{Client, Key, Mouse, Sleep, Tap, Wheel};
+
+/// Plays a scenario against a daemon; returns its transcript, one line per step and its output.
+fn play(bin: &Path, config: &str, steps: &[Step]) -> (String, String) {
+    let kb = Fake::keyboard();
+    let mouse = Fake::mouse();
+    let mut d = Daemon::start(bin, config);
+    let id = d.wait_match("e2e keyboard");
+    let quiet = Duration::from_millis(60);
+    let _ = d.output(quiet);
+
+    let mut t = String::new();
+    for (i, s) in steps.iter().enumerate() {
+        let label = match s {
+            Step::Key(c, down) => {
+                kb.key(*c, *down);
+                format!("key {c} {down}")
+            }
+            Step::Tap(c) => {
+                kb.key(*c, true);
+                kb.key(*c, false);
+                format!("tap {c}")
+            }
+            Step::Sleep(ms) => {
+                std::thread::sleep(Duration::from_millis(*ms));
+                format!("sleep {ms}")
+            }
+            Step::Client(args) => d.client(args),
+            Step::Mouse(c, down) => {
+                mouse.emit(EV_KEY, *c, i32::from(*down));
+                format!("mouse {c} {down}")
+            }
+            Step::Wheel(v) => {
+                mouse.emit(EV_REL, REL_WHEEL, *v);
+                format!("wheel {v}")
+            }
+        };
+        let _ = writeln!(t, "{i}: {label}");
+        for l in d.output(quiet) {
+            let _ = writeln!(t, "    {l}");
+        }
+    }
+
+    if Path::new("/tmp/e2e-command").exists() {
+        t.push_str("command ran\n");
+    }
+    assert_eq!(d.stop(), None, "{} exited", bin.display());
+    (t, id)
+}
+
+/// Plays a scenario against both daemons and compares.
+fn compare(env: &Env, config: &str, steps: &[Step]) {
+    let (c, c_id) = play(&env.c, config, steps);
+    let (rs, rs_id) = play(&env.rs, config, steps);
+    // The transcripts, for a look at what was compared.
+    if let Some(dir) = std::env::var_os("KEYD_E2E_OUT") {
+        let name = std::thread::current()
+            .name()
+            .unwrap_or("test")
+            .replace("::", "-");
+        std::fs::write(Path::new(&dir).join(format!("{name}.transcript")), &rs).unwrap();
+    }
+    assert_eq!(c_id, rs_id, "device ids differ");
+    assert!(c == rs, "keyd:\n{c}\nkeyd-rs:\n{rs}");
+    // A scenario that nothing comes out of tests nothing.
+    assert!(
+        rs.contains("    kbd") || rs.contains("    ptr"),
+        "no output:\n{rs}"
+    );
+}
+
+const BASIC: &str = "[ids]
+*
+
+[main]
+capslock = overload(control, esc)
+a = b
+s = macro(h e l l o)
+d = oneshot(shift)
+f = layer(nav)
+g = toggle(nav)
+j = timeout(k, 150, l)
+1 = leftmouse
+2 = scrollup
+3 = command(touch /tmp/e2e-command)
+
+[nav]
+h = left
+";
+
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn basic_bindings() {
+    let Some(env) = env() else { return };
+    compare(
+        &env,
+        BASIC,
+        &[
+            Tap(KEY_A),
+            Tap(KEY_CAPSLOCK),
+            Key(KEY_CAPSLOCK, true),
+            Tap(KEY_C),
+            Key(KEY_CAPSLOCK, false),
+            Tap(KEY_S),
+            Tap(KEY_D),
+            Tap(KEY_X),
+            Key(KEY_F, true),
+            Tap(KEY_H),
+            Key(KEY_F, false),
+            Tap(KEY_G),
+            Tap(KEY_H),
+            Tap(KEY_G),
+            Tap(KEY_J),
+            Sleep(300),
+            Key(KEY_J, true),
+            Sleep(300),
+            Key(KEY_J, false),
+            Tap(KEY_1),
+            Tap(KEY_2),
+            Tap(KEY_3),
+            Sleep(100),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn socket_commands() {
+    let Some(env) = env() else { return };
+    compare(
+        &env,
+        "[ids]\n*\n[main]\na = b\n",
+        &[
+            Tap(KEY_A),
+            Client(&["bind", "a = x"]),
+            Tap(KEY_A),
+            Client(&["bind", "nolayer.a = x"]),
+            Client(&["bind", "reset"]),
+            Tap(KEY_A),
+            Client(&["input", "Hi there é"]),
+            Client(&["input", "-t", "2000", "abc"]),
+            Client(&["input", "-t", "2000000", "abc"]),
+            Client(&["do", "C-a 20ms b"]),
+            Client(&["do", "nokey"]),
+            Client(&["reload"]),
+            Tap(KEY_A),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn layers_chords_and_mice() {
+    let Some(env) = env() else { return };
+    compare(
+        &env,
+        "[ids]
+*
+
+[global]
+chord_timeout = 40
+oneshot_timeout = 500
+
+[main]
+j+k = esc
+capslock = overload(nav, esc)
+d = oneshot(nav)
+2 = setlayout(dvorak)
+
+[nav]
+h = left
+l = macro(C-a 30ms C-e)
+
+[dvorak:layout]
+s = o
+",
+        &[
+            Key(KEY_J, true),
+            Key(KEY_K, true),
+            Key(KEY_J, false),
+            Key(KEY_K, false),
+            Key(KEY_J, true),
+            Sleep(100),
+            Key(KEY_J, false),
+            Key(KEY_CAPSLOCK, true),
+            Tap(KEY_H),
+            Tap(KEY_L),
+            Key(KEY_CAPSLOCK, false),
+            Key(KEY_CAPSLOCK, true),
+            Mouse(BTN_LEFT, true),
+            Mouse(BTN_LEFT, false),
+            Key(KEY_CAPSLOCK, false),
+            Tap(KEY_D),
+            Sleep(700),
+            Tap(KEY_H),
+            Tap(KEY_2),
+            Tap(KEY_S),
+            Wheel(2),
+        ],
+    );
+}
+
+/// A key held when the daemon starts: the device is taken once it is released, and the release reaches the
+/// others.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn key_held_at_start() {
+    let Some(env) = env() else { return };
+    for bin in [&env.c, &env.rs] {
+        let kb = Fake::keyboard();
+        // Someone else watching the keyboard: what reaches it.
+        let other = rustix::fs::open(
+            &kb.evdev,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        kb.key(KEY_ENTER, true);
+        std::thread::sleep(Duration::from_millis(20));
+
+        write_config("[ids]\n*\n[main]\na = b\n");
+        let daemon = Running(
+            Command::new(bin)
+                .env("NO_COLOR", "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        kb.key(KEY_ENTER, false);
+
+        // The release reached the other reader.
+        wait_for("the release", Duration::from_secs(2), || {
+            let mut buf = [0u8; EVENT_SIZE * 64];
+            let mut found = false;
+            while let Ok(n) = rustix::io::read(&other, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                found |= buf[..n].as_chunks::<EVENT_SIZE>().0.iter().any(|b| {
+                    let e = Event::from_bytes(b);
+                    e.ty == EV_KEY && e.code == KEY_ENTER && e.value == 0
+                });
+            }
+            found.then_some(())
+        });
+
+        // Then the device is the daemon's: a typed `a` no longer reaches the other reader.
+        std::thread::sleep(Duration::from_millis(100));
+        kb.key(KEY_A, true);
+        kb.key(KEY_A, false);
+        std::thread::sleep(Duration::from_millis(50));
+        let mut buf = [0u8; EVENT_SIZE * 64];
+        let n = rustix::io::read(&other, &mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "{}: the device was not taken", bin.display());
+        drop(daemon);
+    }
+}
+
+/// The panic sequence ends both daemons.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn panic_sequence() {
+    let Some(env) = env() else { return };
+    for bin in [&env.c, &env.rs] {
+        let kb = Fake::keyboard();
+        let mut d = Daemon::start(bin, "[ids]\n*\n");
+        d.wait_match("e2e keyboard");
+        for k in [KEY_BACKSPACE, KEY_ENTER, KEY_ESC] {
+            kb.key(k, true);
+        }
+        let status = wait_for("the daemon to exit", Duration::from_secs(2), || {
+            d.child.0.try_wait().unwrap()
+        });
+        assert_eq!(status.code(), Some(255), "{}", bin.display());
+        let _ = d.stop();
+    }
+}
+
+/// LEDs set on the virtual keyboard reach the keyboards it stands for, and `layer_indicator` lights capslock.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn leds() {
+    let Some(env) = env() else { return };
+    let mut results = Vec::new();
+    for bin in [&env.c, &env.rs] {
+        let kb = Fake::keyboard();
+        let mut d = Daemon::start(
+            bin,
+            "[ids]\n*\n[global]\nlayer_indicator = 1\n[main]\ng = toggle(nav)\n[nav]\n",
+        );
+        d.wait_match("e2e keyboard");
+        let _ = kb.leds();
+
+        keyd::ipc::write_all(
+            &d.kbd,
+            &Event {
+                ty: EV_LED,
+                code: LED_NUML,
+                value: 1,
+            }
+            .to_bytes(),
+        )
+        .unwrap();
+        keyd::ipc::write_all(&d.kbd, &Event::SYN.to_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let propagated = kb.leds();
+
+        kb.key(KEY_G, true);
+        kb.key(KEY_G, false);
+        std::thread::sleep(Duration::from_millis(50));
+        let indicator = kb.leds();
+        results.push((propagated, indicator));
+        let _ = d.stop();
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[1].1, vec![(LED_CAPSL, 1)], "{results:?}");
+}
+
+/// `keyd listen` tells the layer changes.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn listen() {
+    let Some(env) = env() else { return };
+    let mut results = Vec::new();
+    for bin in [&env.c, &env.rs] {
+        let kb = Fake::keyboard();
+        let mut d = Daemon::start(
+            bin,
+            "[ids]\n*\n[main]\nf = layer(nav)\ng = toggle(nav)\n[nav]\n",
+        );
+        d.wait_match("e2e keyboard");
+        kb.key(KEY_F, true);
+        kb.key(KEY_F, false);
+        let _ = d.output(Duration::from_millis(30));
+
+        let listener = Command::new(bin)
+            .arg("listen")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        kb.key(KEY_G, true);
+        kb.key(KEY_G, false);
+        kb.key(KEY_F, true);
+        kb.key(KEY_F, false);
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_child(&listener),
+            rustix::process::Signal::TERM,
+        );
+        let out = listener.wait_with_output().unwrap();
+        results.push(String::from_utf8_lossy(&out.stdout).into_owned());
+        let _ = d.stop();
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[1], "/main\n+nav\n+nav\n-nav\n");
+}
+
+/// keyd-rs only: keys held on a device that goes away are released (keyd leaves them pressed).
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn device_removed_while_held() {
+    let Some(env) = env() else { return };
+    let kb = Fake::keyboard();
+    let mut d = Daemon::start(&env.rs, "[ids]\n*\n[main]\ncapslock = layer(control)\n");
+    d.wait_match("e2e keyboard");
+    kb.key(KEY_CAPSLOCK, true);
+    assert_eq!(d.output(Duration::from_millis(30)), ["kbd 1 29 1"]);
+    drop(kb);
+    assert_eq!(d.output(Duration::from_millis(100)), ["kbd 1 29 0"]);
+    let _ = d.stop();
+}
+
+/// Key to output latency through each daemon, from the kernel's time stamps of the input and output events.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn latency() {
+    let Some(env) = env() else { return };
+    let mut report = String::new();
+    for bin in [&env.c, &env.rs] {
+        let kb = Fake::keyboard();
+        let mut d = Daemon::start(bin, "[ids]\n*\n[main]\na = b\n");
+        d.wait_match("e2e keyboard");
+        let _ = d.output(Duration::from_millis(30));
+
+        let mut lat = Vec::new();
+        for i in 0..2000 {
+            // The device is the daemon's, so nobody else sees its events: the input time is the time of the write,
+            // on the clock evdev stamps events with by default.
+            let t = rustix::time::clock_gettime(rustix::time::ClockId::Realtime);
+            let t_in = t.tv_sec * 1_000_000 + t.tv_nsec / 1000;
+            kb.key(KEY_A, i % 2 == 0);
+            let t_out = wait_for("an event", Duration::from_secs(1), || {
+                let mut b = [0u8; EVENT_SIZE];
+                match rustix::io::read(&d.kbd, &mut b) {
+                    Ok(EVENT_SIZE) => {
+                        let e = Event::from_bytes(&b);
+                        // The struct timeval that starts the event.
+                        let sec = i64::from_ne_bytes(b[..8].try_into().unwrap());
+                        let usec = i64::from_ne_bytes(b[8..16].try_into().unwrap());
+                        (e.ty == EV_KEY && e.value != 2).then_some(sec * 1_000_000 + usec)
+                    }
+                    _ => None,
+                }
+            });
+            lat.push(t_out - t_in);
+            // The SYN after it.
+            let mut b = [0u8; EVENT_SIZE * 8];
+            let _ = rustix::io::read(&d.kbd, &mut b);
+        }
+        lat.sort_unstable();
+        let p = |permille: usize| lat[(lat.len() - 1) * permille / 1000];
+        let _ = writeln!(
+            report,
+            "{}: median {} µs, p99 {} µs, max {} µs",
+            bin.display(),
+            p(500),
+            p(990),
+            p(1000)
+        );
+        let _ = d.stop();
+    }
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), report.as_bytes());
+    if let Some(dir) = std::env::var_os("KEYD_E2E_OUT") {
+        std::fs::write(Path::new(&dir).join("latency.report"), report).unwrap();
+    }
+}
