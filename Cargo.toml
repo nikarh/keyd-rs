@@ -52,3 +52,10 @@ debug = false
 [profile.release]
 strip = true
 panic = "abort"
+
+[[bench]]
+name = "core"
+harness = false
+
+[dev-dependencies]
+rustix = { version = "1.1.6", features = ["thread"] }

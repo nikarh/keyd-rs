@@ -25,3 +25,8 @@ run = "reference/gen-tables.sh"
 description = "Run the end-to-end tests in throwaway VMs (virtme-ng, KVM), against keyd's own daemon"
 usage = 'arg "[filter]" help="Only the tests whose names contain this"'
 run = "e2e/run.sh {{arg(name='filter', default='')}}"
+
+[tasks.bench]
+description = "Time the keyboard core against keyd's (BENCH_PROFILE=1: where the instructions go)"
+run = "cargo bench --bench core"
+env = { CARGO_PROFILE_BENCH_STRIP = "false", CARGO_PROFILE_BENCH_DEBUG = "line-tables-only" }
