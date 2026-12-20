@@ -7,14 +7,20 @@
 # that share a socket path and device names, so in one VM they would have to take turns.
 #
 # Usage: e2e/run.sh [substring of test names]
-# Environment: E2E_KERNEL, a kernel for vng --run (default: the host's); E2E_TIMEOUT, seconds per test (120);
+# Environment: E2E_KEYD_RS, the keyd-rs binary to test (default: a release build, made here; mise run e2e:musl
+# tests the static musl build); E2E_KERNEL, a kernel for vng --run (default: the host's); E2E_TIMEOUT, seconds
+# per test (120);
 # E2E_JOBS, how many VMs at once (half the CPUs: the comparisons play timeouts of tens of milliseconds, which an
 # overloaded host would stretch differently for each daemon).
 set -eu
 cd "$(dirname "$0")/.."
 
-cargo build --release --locked --quiet
-keyd_rs=$PWD/target/release/keyd
+if [ -n "${E2E_KEYD_RS:-}" ]; then
+    keyd_rs=$(realpath "$E2E_KEYD_RS")
+else
+    cargo build --release --locked --quiet
+    keyd_rs=$PWD/target/release/keyd
+fi
 keyd_c=$(reference/build-keyd.sh)
 # The test's own artifact: cargo also reports the keyd binary that integration tests get built with.
 test_bin=$(cargo test --release --locked --quiet --test e2e --no-run --message-format=json 2>/dev/null |
@@ -56,7 +62,8 @@ jobs=${E2E_JOBS:-$(($(nproc) / 2))}
 [ "$jobs" -ge 1 ] || jobs=1
 export E2E_KERNEL guest_script out
 E2E_KERNEL=${E2E_KERNEL:-}
-# shellcheck disable=SC2016
+# One test name per line (they have no spaces); the script is single-quoted for the sh it runs in.
+# shellcheck disable=SC2016,SC2086
 printf '%s\n' $tests | xargs -P "$jobs" -I '{}' sh -c '
     vng --run $E2E_KERNEL --user root --cpus 2 --memory 512M --rwdir "$out" \
         -e "sh '"'"'$guest_script'"'"' {}" >"$out/{}.vm.log" 2>&1 </dev/null

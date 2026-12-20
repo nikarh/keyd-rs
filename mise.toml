@@ -1,5 +1,16 @@
+# Tools for CI and the release workflows (Rust itself comes from rust-toolchain.toml), at pinned versions. zig and
+# cargo-zigbuild build the release binaries against glibc 2.28 (scripts/check-binaries.sh checks they need nothing
+# newer) and the static musl ones.
 [tools]
 git-cliff = "2.14.2"
+# The dependency audit (CI's and `mise run deny`): advisories, licenses, bans and sources.
+cargo-deny = "0.22.3"
+zig = "0.17.1"
+"github:rust-cross/cargo-zigbuild" = "0.24.1"
+# Embeds the list of crates in the release binaries, for `cargo audit bin` and SBOM scanners.
+"github:rust-secure-code/cargo-auditable" = "0.7.8"
+# The SBOMs (SPDX) of the release archives.
+syft = "1.57.2"
 
 [tasks.fmt]
 description = "Format the code"
@@ -13,9 +24,14 @@ run = ["cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings"
 description = "Run the unit, upstream and differential tests (the VM tests: e2e)"
 run = "cargo test --locked"
 
-[tasks.check]
-description = "Everything CI checks, except the VM tests"
+[tasks.ci]
+description = "What CI's check job runs: lint, tests, and that every action is pinned and allowed"
 depends = ["lint", "test"]
+run = "scripts/check-actions.sh"
+
+[tasks.check]
+description = "Everything CI checks, except the VM tests (mise run e2e) and the release archive"
+depends = ["ci", "deny"]
 
 [tasks.tables]
 description = "Regenerate src/tables/ from keyd's sources"
@@ -24,7 +40,15 @@ run = "reference/gen-tables.sh"
 [tasks.e2e]
 description = "Run the end-to-end tests in throwaway VMs (virtme-ng, KVM), against keyd's own daemon"
 usage = 'arg "[filter]" help="Only the tests whose names contain this"'
-run = "e2e/run.sh {{arg(name='filter', default='')}}"
+run = 'e2e/run.sh "${usage_filter:-}"'
+
+[tasks."e2e:musl"]
+description = "The end-to-end tests against the static musl build (as released), in throwaway VMs"
+usage = 'arg "[filter]" help="Only the tests whose names contain this"'
+run = [
+  "cargo zigbuild --locked --release --target x86_64-unknown-linux-musl",
+  'E2E_KEYD_RS=target/x86_64-unknown-linux-musl/release/keyd e2e/run.sh "${usage_filter:-}"',
+]
 
 [tasks.bench]
 description = "Time the keyboard core against keyd's (BENCH_PROFILE=1: where the instructions go)"
@@ -32,5 +56,5 @@ run = "cargo bench --bench core"
 env = { CARGO_PROFILE_BENCH_STRIP = "false", CARGO_PROFILE_BENCH_DEBUG = "line-tables-only" }
 
 [tasks.deny]
-description = "Check the dependencies' licenses, advisories and sources"
-run = "cargo deny check"
+description = "Audit dependencies as CI does: advisories, licenses, duplicates, sources"
+run = "cargo deny --all-features check"
