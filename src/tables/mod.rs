@@ -2,6 +2,7 @@
 
 #![allow(clippy::unreadable_literal)]
 
+pub mod evdev;
 pub mod keys;
 pub mod unicode;
 

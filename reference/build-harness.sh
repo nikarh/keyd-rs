@@ -16,7 +16,7 @@ cc -std=c11 -O1 -g -D_DEFAULT_SOURCE -D_GNU_SOURCE -fsanitize=address,undefined 
     -DVERSION='"reference"' -DSOCKET_PATH='"/nonexistent"' -DCONFIG_DIR='"/nonexistent"' \
     -DDATA_DIR='"/nonexistent-keyd-data"' -Dfork=harness_fork -Dusleep=harness_usleep \
     -iquote "$src" -o "$out" "$here/harness.c" \
-    "$src/config.c" "$src/ini.c" "$src/keyboard.c" "$src/keys.c" "$src/log.c" "$src/macro.c" "$src/string.c" \
+    "$src/config.c" "$src/device.c" "$src/dbg.c" "$src/ini.c" "$src/keyboard.c" "$src/keys.c" "$src/log.c" "$src/macro.c" "$src/string.c" \
     "$src/unicode.c"
 
 echo "$out"

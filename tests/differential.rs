@@ -889,3 +889,118 @@ fn differential() {
         "{skipped} of {cases} cases crashed keyd"
     );
 }
+
+/// Input events through keyd's `device_read_event()` and keyd-rs's converter, and device names through both
+/// `generate_uid()`s.
+#[test]
+fn device_events_and_ids() {
+    use keyd::evdev::{Converter, DeviceEvent, generate_uid};
+    use keyd::input::Event;
+
+    let harness = harness();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("differential");
+    std::fs::create_dir_all(&dir).unwrap();
+    let empty_conf = dir.join("empty.conf");
+    std::fs::write(&empty_conf, "[ids]\n*\n").unwrap();
+
+    let mut rng = Rng(0x00de_b1ce);
+    let mut commands = Vec::new();
+    let mut rust = String::new();
+
+    let range = |rng: &mut Rng| -> u32 {
+        *rng.pick(&[
+            0,
+            1,
+            5,
+            255,
+            1024,
+            4096,
+            65535,
+            u32::MAX,
+            0x8000_0000,
+            0x7fff_ffff,
+        ])
+    };
+    let value = |rng: &mut Rng| -> i32 {
+        *rng.pick(&[
+            0,
+            1,
+            2,
+            3,
+            -1,
+            255,
+            256,
+            257,
+            -256,
+            1024,
+            70000,
+            i32::MAX,
+            i32::MIN,
+            -7,
+        ])
+    };
+
+    for _ in 0..200 {
+        let (minx, maxx, miny, maxy) = (
+            range(&mut rng),
+            range(&mut rng),
+            range(&mut rng),
+            range(&mut rng),
+        );
+        commands.push(format!("dev {minx} {maxx} {miny} {maxy}"));
+        rust.push_str(".\n");
+        let mut conv = Converter::new(minx, maxx, miny, maxy);
+
+        for _ in 0..rng.below(40) {
+            let ty = *rng.pick(&[0u16, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 17, 20, 31]);
+            let code = match rng.below(4) {
+                0 => u16::try_from(rng.below(800)).unwrap(),
+                1 => *rng.pick(&[
+                    0u16, 1, 3, 6, 8, 0x110, 0x116, 0x117, 0x1d0, 0x2ff, 0x246, 0x174,
+                ]),
+                _ => u16::try_from(rng.below(16)).unwrap(),
+            };
+            let v = value(&mut rng);
+            commands.push(format!("devev {ty} {code} {v}"));
+
+            let line = match conv.convert(Event { ty, code, value: v }) {
+                None => "none".to_string(),
+                Some(DeviceEvent::Key { code, pressed }) => format!("key {code} {pressed}"),
+                Some(DeviceEvent::Led { code, value }) => format!("led {code} {value}"),
+                Some(DeviceEvent::MouseMove { x, y }) => format!("move {x} {y}"),
+                Some(DeviceEvent::MouseMoveAbs { x, y }) => format!("abs {x} {y}"),
+                Some(DeviceEvent::MouseScroll { x, y }) => format!("scroll {x} {y}"),
+            };
+            let _ = writeln!(rust, "{line}\n.");
+        }
+    }
+
+    for _ in 0..2000 {
+        let num_keys = u32::try_from(rng.next() >> 32).unwrap() >> rng.below(32);
+        let (absmask, relmask) = (
+            u8::try_from(rng.below(256)).unwrap(),
+            u8::try_from(rng.below(256)).unwrap(),
+        );
+        let name: Vec<u8> = (0..rng.below(100))
+            .map(|_| u8::try_from(1 + rng.below(255)).unwrap())
+            .collect();
+        let hex = name.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        let hex = if hex.is_empty() { "00".into() } else { hex };
+        commands.push(format!("uid {num_keys} {absmask} {relmask} {hex}"));
+        let _ = writeln!(
+            rust,
+            "uid {}\n.",
+            generate_uid(num_keys, absmask, relmask, &name)
+        );
+    }
+
+    for kind in ["key ", "led ", "move ", "abs ", "scroll ", "none"] {
+        assert!(rust.contains(kind), "no {kind:?} event was generated");
+    }
+
+    let c = run_c(&harness, &commands, &empty_conf).expect("the harness runs");
+    assert!(c == rust, "{}", first_difference(&c, &rust));
+}

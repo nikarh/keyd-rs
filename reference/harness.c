@@ -7,6 +7,9 @@
  *   kbd                      a keyboard for the last config
  *   ev <code> <0|1> <time>   a key event (code 0: a timeout): its output, then "t <timeout>"
  *   eval <expression>        keyd bind: "eval <ret> <error>"
+ *   dev <minx> <maxx> <miny> <maxy>   a device for devev, with these axis ranges
+ *   devev <type> <code> <value>       an input event of that device: what device_read_event() makes of it
+ *   uid <num_keys> <absmask> <relmask> <name in hex>   generate_uid()
  * Each command's output ends with a line ".".
  *
  * Built by build-harness.sh with fork() and usleep() replaced by functions that print what keyd would do.
@@ -16,10 +19,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <unistd.h>
+
 #include "keyd.h"
+
+uint32_t generate_uid(uint32_t num_keys, uint8_t absmask, uint8_t relmask, const char *name);
 
 static struct config config;
 static struct keyboard *kbd;
+static struct device dev;
+static int devpipe[2] = { -1, -1 };
 
 static void put_bytes(const char *s)
 {
@@ -223,6 +232,47 @@ int main(void)
 			config_parse(&scratch, getenv("HARNESS_EMPTY_CONF"));
 			ret = kbd_eval(kbd, line + 5);
 			printf("eval %d %s\n", ret < 0 ? -1 : ret, ret < 0 ? errstr : "");
+		} else if (!strncmp(line, "dev ", 4)) {
+			if (devpipe[0] < 0 && pipe(devpipe))
+				return 3;
+			memset(&dev, 0, sizeof dev);
+			dev.fd = devpipe[0];
+			if (sscanf(line + 4, "%u %u %u %u", &dev._minx, &dev._maxx, &dev._miny, &dev._maxy) != 4)
+				return 2;
+		} else if (!strncmp(line, "devev ", 6)) {
+			struct input_event ev = {0};
+			struct device_event *de;
+			int type, code, value;
+
+			if (sscanf(line + 6, "%d %d %d", &type, &code, &value) != 3)
+				return 2;
+			ev.type = type;
+			ev.code = code;
+			ev.value = value;
+			if (write(devpipe[1], &ev, sizeof ev) != sizeof ev)
+				return 3;
+
+			de = device_read_event(&dev);
+			if (!de)
+				printf("none\n");
+			else switch (de->type) {
+			case DEV_KEY: printf("key %d %d\n", de->code, de->pressed); break;
+			case DEV_LED: printf("led %d %d\n", de->code, de->pressed); break;
+			case DEV_MOUSE_MOVE: printf("move %d %d\n", de->x, de->y); break;
+			case DEV_MOUSE_MOVE_ABS: printf("abs %d %d\n", de->x, de->y); break;
+			case DEV_MOUSE_SCROLL: printf("scroll %d %d\n", de->x, de->y); break;
+			default: printf("other %d\n", de->type); break;
+			}
+		} else if (!strncmp(line, "uid ", 4)) {
+			unsigned num_keys, absmask, relmask;
+			char hex[1024], name[512] = {0};
+			size_t i;
+
+			if (sscanf(line + 4, "%u %u %u %1023s", &num_keys, &absmask, &relmask, hex) != 4)
+				return 2;
+			for (i = 0; hex[2 * i] && hex[2 * i + 1] && i < sizeof name - 1; i++)
+				sscanf(hex + 2 * i, "%2hhx", (unsigned char *)&name[i]);
+			printf("uid %u\n", generate_uid(num_keys, absmask, relmask, name));
 		} else {
 			return 2;
 		}
