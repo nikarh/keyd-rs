@@ -198,7 +198,7 @@ fn main() -> ExitCode {
         "version" | "-v" | "--version" => {
             out(&format!(
                 "keyd-rs {} (keyd 2.6.0)\n",
-                env!("CARGO_PKG_VERSION")
+                env!("KEYD_RS_VERSION")
             ));
             ExitCode::SUCCESS
         }

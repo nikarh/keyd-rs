@@ -313,7 +313,7 @@ impl Daemon {
 
         log::log(&format!(
             "Starting keyd-rs {} (keyd 2.6.0)\n",
-            env!("CARGO_PKG_VERSION")
+            env!("KEYD_RS_VERSION")
         ));
         d.scan_devices();
         d
