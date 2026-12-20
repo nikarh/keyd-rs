@@ -1124,3 +1124,78 @@ fn syscalls() {
         std::fs::write(Path::new(&dir).join("syscalls.report"), report).unwrap();
     }
 }
+
+/// A keyboard plugged in after the daemon started (found through inotify), then a changed config and a reload.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn hotplug_and_reload() {
+    let Some(env) = env() else { return };
+    let mut transcripts = Vec::new();
+    for bin in [&env.c, &env.rs] {
+        let mut d = Daemon::start(bin, "[ids]\n*\n[main]\na = b\n");
+        let kb = Fake::keyboard();
+        d.wait_match("e2e keyboard");
+        let quiet = Duration::from_millis(60);
+        let _ = d.output(quiet);
+
+        let mut t = Vec::new();
+        kb.key(KEY_A, true);
+        kb.key(KEY_A, false);
+        t.extend(d.output(quiet));
+
+        write_config("[ids]\n*\n[main]\na = c\ns = layer(control)\n");
+        t.push(d.client(&["reload"]));
+        // The keyboard is taken again, by the new config.
+        d.seen.clear();
+        d.wait_match("e2e keyboard");
+        let _ = d.output(quiet);
+        kb.key(KEY_A, true);
+        kb.key(KEY_A, false);
+        kb.key(KEY_S, true);
+        kb.key(KEY_X, true);
+        kb.key(KEY_X, false);
+        kb.key(KEY_S, false);
+        t.extend(d.output(quiet));
+        transcripts.push(t);
+        let _ = d.stop();
+    }
+    assert_eq!(transcripts[0], transcripts[1]);
+    assert!(
+        transcripts[1].iter().any(|l| l == "kbd 1 46 1"),
+        "{transcripts:?}"
+    );
+}
+
+/// keyd-rs only: events the kernel dropped (the daemon stopped while a flood came) are made up for: a key held
+/// before, and released within what was dropped, does not stay pressed (keyd leaves it so).
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn dropped_events() {
+    let Some(env) = env() else { return };
+    let kb = Fake::keyboard();
+    let mut d = Daemon::start(&env.rs, "[ids]\n*\n[main]\ncapslock = layer(control)\n");
+    d.wait_match("e2e keyboard");
+    kb.key(KEY_CAPSLOCK, true);
+    assert_eq!(d.output(Duration::from_millis(30)), ["kbd 1 29 1"]);
+
+    let pid = rustix::process::Pid::from_child(&d.child.0);
+    rustix::process::kill_process(pid, rustix::process::Signal::STOP).unwrap();
+    // Far more than a client's buffer holds; the release in the middle of it.
+    for i in 0..2000 {
+        if i == 1000 {
+            kb.key(KEY_CAPSLOCK, false);
+        }
+        kb.key(KEY_X, i % 2 == 0);
+    }
+    kb.key(KEY_X, false);
+    rustix::process::kill_process(pid, rustix::process::Signal::CONT).unwrap();
+    let _ = d.output(Duration::from_millis(100));
+
+    let vkbd = keyd::evdev::Device::open(&evdev_named("keyd virtual keyboard").unwrap())
+        .unwrap()
+        .unwrap();
+    let mut held = [0u8; keyd::input::KEY_BITS_LEN];
+    vkbd.key_state(&mut held).unwrap();
+    assert!(held.iter().all(|&b| b == 0), "keys held: {held:?}");
+    let _ = d.stop();
+}
