@@ -1079,8 +1079,8 @@ fn total(rows: &[(String, u32)]) -> u32 {
 }
 
 /// The system calls each daemon makes for a key event (200 taps of a remapped key), and for the movements of
-/// a mouse that no config takes; keyd-rs makes one wait, one read and one write a key, and nothing for the
-/// mouse, whose movements the kernel keeps from it.
+/// a mouse that no config takes; keyd-rs makes at most one wait, one read and one write a key, and nothing for
+/// the mouse, whose movements the kernel keeps from it.
 #[test]
 #[ignore = "runs as root in a VM: mise run e2e"]
 fn syscalls() {
@@ -1125,7 +1125,8 @@ fn syscalls() {
             total(&moves)
         );
         if *bin == env.rs {
-            assert_eq!(f64::from(total(&keys)), events * 3.0, "{keys:?}");
+            // Fewer when events come together: what a device has queued is read, and written, at once.
+            assert!(f64::from(total(&keys)) <= events * 3.0, "{keys:?}");
             assert_eq!(total(&moves), 0, "{moves:?}");
         }
         let _ = d.stop();

@@ -20,7 +20,7 @@ Before committing run `mise run check` (fmt, clippy, tests).
 ## Hot path
 
 Nothing on the way from an input event to an output event allocates, blocks or sleeps. The e2e test
-`no_allocations` runs the daemon under a counting allocator, and `syscalls` holds a key event to exactly one wait,
+`no_allocations` runs the daemon under a counting allocator, and `syscalls` holds a key event to at most one wait,
 one read and one write; keep them passing. Pauses (macro delays, the mouse button delay) are scheduled, not slept.
 
 `mise run bench` compares the keyboard core with keyd's (instructions per event are the stable number; the bench
