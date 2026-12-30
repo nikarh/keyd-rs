@@ -105,6 +105,9 @@ Besides the bugs above, which it doesn't have:
 - **Grabbing a device waits for its keys to be released without busy waiting.** keyd spins at real-time priority,
   then sleeps 100 µs and hopes the release reached everyone else. keyd-rs follows the key state from the device's own
   events and grabs once the device has nothing held.
+- **A device that another program has grabbed is taken once that program lets go.** keyd tries once, so a keyboard that
+  a boot splash still holds while keyd starts isn't remapped until keyd is restarted. keyd-rs tries again, at most a
+  second apart.
 - **Keys held on a device that goes away are released.** keyd leaves them pressed on its virtual keyboard. When the
   kernel drops events because the daemon fell behind (`SYN_DROPPED`), keyd-rs reads the key state again and releases
   what was released meanwhile; keyd leaves those keys stuck as well.
@@ -155,7 +158,7 @@ from a key to its output in a VM, which mostly measures the VM's scheduling.
 - **End-to-end tests** ([tests/e2e.rs](tests/e2e.rs)), as root in throwaway VMs (virtme-ng, KVM): virtual keyboards
   and mice typed on through uinput, the same scenarios played through keyd's daemon and keyd-rs and their virtual
   devices' output compared; the socket commands, `listen`, `monitor`, LEDs, hotplug and reload, the panic sequence,
-  grabbing with a key held, dropped events; a count of the system calls of a key; and the running daemon checked to
+  grabbing with a key held or a device another program has, dropped events; a count of the system calls of a key; and the running daemon checked to
   allocate nothing (it runs in the test's process, under a counting allocator). Each test boots its own VM; all of
   them take about 11 seconds on a 22-thread laptop.
 - **Benchmarks** ([benches/core.rs](benches/core.rs)) against keyd's keyboard code, with instruction and cycle
