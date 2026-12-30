@@ -77,6 +77,7 @@ const KEY_K: u16 = 37;
 const KEY_L: u16 = 38;
 const KEY_ENTER: u16 = 28;
 const KEY_C: u16 = 46;
+const KEY_B: u16 = 48;
 const KEY_X: u16 = 45;
 const KEY_CAPSLOCK: u16 = 58;
 
@@ -849,6 +850,52 @@ fn listen() {
     }
     assert_eq!(results[0], results[1]);
     assert_eq!(results[1], "/main\n+nav\n+nav\n-nav\n");
+}
+
+/// keyd-rs only: a keyboard that another program has grabbed at the start (a boot splash) is taken once it lets go,
+/// but not while a key is held. keyd tries once.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn grabbed_by_another_program() {
+    let Some(env) = env() else { return };
+    let kbd = Fake::keyboard();
+    let other = rustix::fs::open(
+        &kbd.evdev,
+        OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    sys::ioctl_int(&other, sys::EVIOCGRAB, 1).unwrap();
+
+    let mut d = Daemon::start(&env.rs, "[ids]\n*\n[main]\na = b\n");
+    d.wait_log("Failed to grab");
+    // Past the first tries; the key goes down while the other program has the keyboard.
+    std::thread::sleep(Duration::from_millis(500));
+    kbd.key(KEY_S, true);
+    sys::ioctl_int(&other, sys::EVIOCGRAB, 0).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    while let Ok(l) = d.log.try_recv() {
+        assert!(!l.contains("match"), "grabbed with a key held: {l}");
+        assert!(!l.contains("Failed to grab"), "warned again: {l}");
+        d.seen.push(l);
+    }
+    kbd.key(KEY_S, false);
+    d.wait_log("match");
+
+    kbd.key(KEY_A, true);
+    kbd.key(KEY_A, false);
+    let mut buf = [0u8; EVENT_SIZE];
+    let mut keys = Vec::new();
+    wait_for("the remapped key", Duration::from_secs(2), || {
+        while let Ok(EVENT_SIZE) = rustix::io::read(&d.kbd, &mut buf) {
+            let e = Event::from_bytes(&buf);
+            if e.ty == EV_KEY {
+                keys.push((e.code, e.value));
+            }
+        }
+        (keys.len() >= 2).then_some(())
+    });
+    assert_eq!(keys, [(KEY_B, 1), (KEY_B, 0)]);
 }
 
 /// keyd-rs only: keys held on a device that goes away are released (keyd leaves them pressed).

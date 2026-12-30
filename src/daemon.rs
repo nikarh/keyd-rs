@@ -36,6 +36,10 @@ const MAX_CONNECTIONS: usize = 64;
 const MAX_LISTENERS: usize = 32;
 /// keyd gives a client a second to send its request.
 const CLIENT_TIMEOUT_MS: i64 = 1000;
+/// How long to wait before trying again to grab a device that another program has: the first time, doubled up to the
+/// most.
+const GRAB_RETRY_MIN_MS: i64 = 50;
+const GRAB_RETRY_MAX_MS: i64 = 1000;
 /// Scroll steps taken from one wheel event: a device can report any value.
 const MAX_SCROLL_TICKS: i32 = 64;
 
@@ -112,6 +116,8 @@ struct Dev {
     held: [bool; 256],
     /// While awaiting the grab: the keys held, by evdev code, as the stream of events has shown them.
     tracked: [u8; KEY_BITS_LEN],
+    /// While another program has the device grabbed: when to try again, and the wait after that, in ms.
+    retry: Option<(i64, i64)>,
     /// After `SYN_DROPPED`: the events up to the next report are incomplete.
     dropping: bool,
 }
@@ -505,6 +511,7 @@ impl Daemon {
             kbd: None,
             held: [false; 256],
             tracked: [0; KEY_BITS_LEN],
+            retry: None,
             dropping: false,
         });
         self.manage_device(slot);
@@ -550,10 +557,12 @@ impl Daemon {
             if d.dev.key_state(&mut d.tracked).is_err() {
                 d.tracked = [0; KEY_BITS_LEN];
             }
+            d.retry = None;
             d.state = DevState::AwaitingGrab;
             self.try_grab(slot);
         } else {
             d.kbd = None;
+            d.retry = None;
             if d.state == DevState::Grabbed {
                 let _ = d.dev.grab(false);
             }
@@ -602,11 +611,25 @@ impl Daemon {
 
         if let Err(e) = d.dev.grab(true) {
             crate::debug!(1, "grab {}: {e}", d.dev.path.display());
-            log::log(&format!(
-                "DEVICE: y{{WARNING}} Failed to grab {}\n",
-                d.dev.path.display()
-            ));
+            let busy = e.raw_os_error() == Some(libc::EBUSY);
+            if d.retry.is_none() {
+                log::log(&format!(
+                    "DEVICE: y{{WARNING}} Failed to grab {}{}\n",
+                    d.dev.path.display(),
+                    if busy {
+                        ": another program has it, waiting for it"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            if busy {
+                let wait = d.retry.map_or(GRAB_RETRY_MIN_MS, |(_, wait)| wait);
+                d.retry = Some((now_ms() + wait, (wait * 2).min(GRAB_RETRY_MAX_MS)));
+                return;
+            }
             d.kbd = None;
+            d.retry = None;
             d.state = DevState::Ignored;
             let filter = if d.dev.capabilities & CAP_MOUSE != 0 {
                 Filter::KeysAndWheels
@@ -618,10 +641,32 @@ impl Daemon {
         }
 
         d.state = DevState::Grabbed;
+        d.retry = None;
         d.dropping = false;
         d.held = [false; 256];
         set_filter(&mut d.dev, Filter::All);
         self.log_match(slot);
+    }
+
+    /// Tries again to grab the devices that another program had: a boot splash that keeps the keyboard until the
+    /// login screen, for one. keyd tries once.
+    fn retry_grabs(&mut self, now: i64) {
+        for slot in 0..self.devices.len() {
+            let Some(d) = &mut self.devices[slot] else {
+                continue;
+            };
+            let Some((at, wait)) = d.retry else { continue };
+            if at > now {
+                continue;
+            }
+            // The other program got the events since: the keys held have to be read anew. With one held, the next
+            // look is at the next try, as its release may go to the other program too.
+            d.retry = Some((now + wait, wait));
+            if d.dev.key_state(&mut d.tracked).is_err() {
+                d.tracked = [0; KEY_BITS_LEN];
+            }
+            self.try_grab(slot);
+        }
     }
 
     fn remove_device(&mut self, slot: usize, now: i64) {
@@ -1314,6 +1359,8 @@ impl Daemon {
                 }
             }
 
+            self.retry_grabs(now);
+
             // Clients that are too slow to send their request.
             for slot in 0..self.conns.len() {
                 if let Some(c) = &self.conns[slot]
@@ -1337,6 +1384,12 @@ impl Daemon {
                         .flatten()
                         .filter(|c| !c.replying)
                         .map(|c| c.deadline),
+                )
+                .chain(
+                    self.devices
+                        .iter()
+                        .flatten()
+                        .filter_map(|d| d.retry.map(|(at, _)| at)),
                 )
                 .min();
             let next = [
