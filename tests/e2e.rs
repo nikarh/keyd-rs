@@ -268,19 +268,10 @@ fn write_config(config: &str) {
 
 impl Daemon {
     fn start(bin: &Path, config: &str) -> Self {
-        Self::start_with_delays(bin, config, None)
-    }
-
-    fn start_with_delays(bin: &Path, config: &str, delays: Option<&str>) -> Self {
         write_config(config);
         let _ = std::fs::remove_file("/tmp/e2e-command");
 
-        let mut command = Command::new(bin);
-        command.env_remove("KEYD_GRAB_RETRY_MS");
-        if let Some(delays) = delays {
-            command.env("KEYD_GRAB_RETRY_MS", delays);
-        }
-        let mut child = command
+        let mut child = Command::new(bin)
             .env("NO_COLOR", "1")
             .env_remove("KEYD_DEBUG")
             .stdin(Stdio::null())
@@ -918,7 +909,10 @@ fn grabbed_by_another_program_custom_delay() {
     let other = grab_keyboard(&kbd, OFlags::RDWR);
     let keys: Vec<u16> = (1..=248).collect();
     let second = Fake::new("second keyboard", 0x1234, 0x5679, &keys, &[], &[]);
-    let mut d = Daemon::start_with_delays(&env.rs, "[ids]\n*\n[main]\na = b\n", Some("250"));
+    let mut d = Daemon::start(
+        &env.rs,
+        "[ids]\n*\n[global]\ngrab_retry_delays = 250\n[main]\na = b\n",
+    );
     d.wait_log("Failed to grab");
     d.wait_match("second keyboard");
     assert_remapped(&second, &d);

@@ -242,6 +242,9 @@ pub struct Config {
 
     pub layer_indicator: u8,
     pub disable_modifier_guard: u8,
+    /// Not in keyd: after another program has closed a device that it had grabbed, how long to wait before each try to
+    /// grab it, in ms.
+    pub grab_retry_delays: Vec<u32>,
     pub default_layout: SmallStr<{ MAX_LAYER_NAME_LEN }>,
 }
 
@@ -756,6 +759,7 @@ impl Config {
             chord_hold_timeout: 0,
             layer_indicator: 0,
             disable_modifier_guard: 0,
+            grab_retry_delays: Vec::new(),
             default_layout: SmallStr::default(),
         }
     }
@@ -773,6 +777,8 @@ impl Config {
         config.oneshot_timeout = 0;
         config.macro_timeout = 600;
         config.macro_repeat_timeout = 50;
+        // Linux reports the close just before it drops the grab.
+        config.grab_retry_delays = vec![10, 50];
         config
     }
 
@@ -897,6 +903,13 @@ impl Config {
                 b"macro_repeat_timeout" => self.macro_repeat_timeout = i64::from(v),
                 b"layer_indicator" => self.layer_indicator = v.to_le_bytes()[0],
                 b"overload_tap_timeout" => self.overload_tap_timeout = i64::from(v),
+                b"grab_retry_delays" => match parse_delays(val) {
+                    Some(delays) => self.grab_retry_delays = delays,
+                    None => diag.warn(format!(
+                        "{} is not a valid grab_retry_delays: expected milliseconds separated by commas",
+                        lossy(val)
+                    )),
+                },
                 key => diag.warn(format!("{} is not a valid global option", lossy(key))),
             }
         }
@@ -1459,6 +1472,15 @@ impl Config {
     }
 }
 
+/// Milliseconds separated by commas; `none` is an empty list.
+fn parse_delays(val: &[u8]) -> Option<Vec<u32>> {
+    let val = std::str::from_utf8(val).ok()?.trim();
+    if val == "none" {
+        return Some(Vec::new());
+    }
+    val.split(',').map(|ms| ms.trim().parse().ok()).collect()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self::new()
@@ -1479,6 +1501,22 @@ mod tests {
 
     fn main_key(c: &Config, code: u8) -> Descriptor {
         c.layers[0].keymap[usize::from(code)]
+    }
+
+    #[test]
+    fn grab_retry_delays() {
+        let delays = |val: &str| {
+            let (c, warnings) = parse(&format!("[global]\ngrab_retry_delays = {val}\n"));
+            (c.grab_retry_delays, warnings.len())
+        };
+        assert_eq!(Config::new().grab_retry_delays, [10, 50]);
+        assert_eq!(delays("20"), (vec![20], 0));
+        assert_eq!(delays("5, 20,100"), (vec![5, 20, 100], 0));
+        assert_eq!(delays("none"), (vec![], 0));
+        // The default stays.
+        for wrong in ["-1", "10,", "10 50", "soon", "99999999999"] {
+            assert_eq!(delays(wrong), (vec![10, 50], 1), "{wrong}");
+        }
     }
 
     #[test]
