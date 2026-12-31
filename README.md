@@ -103,11 +103,15 @@ Besides the bugs above, which it doesn't have:
 - **Each keyboard has its own timeouts.** keyd keeps one timeout, for the keyboard last used: holding an overloaded
   key on one keyboard while typing on another could resolve it late.
 - **Grabbing a device waits for its keys to be released without busy waiting.** keyd spins at real-time priority,
-  then sleeps 100 µs and hopes the release reached everyone else. keyd-rs follows the key state from the device's own
-  events and grabs once the device has nothing held.
-- **A device that another program has grabbed is taken once that program lets go.** keyd tries once, so a keyboard that
-  a boot splash still holds while keyd starts isn't remapped until keyd is restarted. keyd-rs tries again, at most a
-  second apart.
+  then sleeps 100 µs and hopes the release reached everyone else. keyd-rs checks the current key state before
+  each grab because another program can receive a press or release that keyd-rs misses.
+- **A busy keyboard can be taken without a reload.** keyd tries once. keyd-rs waits without polling. When a program
+  closes the device or exits, keyd-rs tries to grab it after 10 ms and, if necessary, again 50 ms later. Linux can
+  report the close just before it releases the grab. Set the daemon's `KEYD_GRAB_RETRY_MS` environment variable
+  to a comma-separated list of delays in milliseconds to change the timing and number of attempts. For example,
+  `Environment=KEYD_GRAB_RETRY_MS=20` in a systemd `[Service]` override gives one attempt after 20 ms.
+  If the program releases the grab but keeps the device open, the next key event wakes keyd-rs. The first
+  keystroke passes through unchanged. Remapping starts once all keys are up.
 - **Keys held on a device that goes away are released.** keyd leaves them pressed on its virtual keyboard. When the
   kernel drops events because the daemon fell behind (`SYN_DROPPED`), keyd-rs reads the key state again and releases
   what was released meanwhile; keyd leaves those keys stuck as well.
@@ -158,7 +162,8 @@ from a key to its output in a VM, which mostly measures the VM's scheduling.
 - **End-to-end tests** ([tests/e2e.rs](tests/e2e.rs)), as root in throwaway VMs (virtme-ng, KVM): virtual keyboards
   and mice typed on through uinput, the same scenarios played through keyd's daemon and keyd-rs and their virtual
   devices' output compared; the socket commands, `listen`, `monitor`, LEDs, hotplug and reload, the panic sequence,
-  grabbing with a key held or a device another program has, dropped events; a count of the system calls of a key; and the running daemon checked to
+  grabbing with a key held, idle waits and recovery after a close or an explicit ungrab, dropped events; a count of
+  the system calls of a key; and the running daemon checked to
   allocate nothing (it runs in the test's process, under a counting allocator). Each test boots its own VM; all of
   them take about 11 seconds on a 22-thread laptop.
 - **Benchmarks** ([benches/core.rs](benches/core.rs)) against keyd's keyboard code, with instruction and cycle

@@ -268,10 +268,19 @@ fn write_config(config: &str) {
 
 impl Daemon {
     fn start(bin: &Path, config: &str) -> Self {
+        Self::start_with_delays(bin, config, None)
+    }
+
+    fn start_with_delays(bin: &Path, config: &str, delays: Option<&str>) -> Self {
         write_config(config);
         let _ = std::fs::remove_file("/tmp/e2e-command");
 
-        let mut child = Command::new(bin)
+        let mut command = Command::new(bin);
+        command.env_remove("KEYD_GRAB_RETRY_MS");
+        if let Some(delays) = delays {
+            command.env("KEYD_GRAB_RETRY_MS", delays);
+        }
+        let mut child = command
             .env("NO_COLOR", "1")
             .env_remove("KEYD_DEBUG")
             .stdin(Stdio::null())
@@ -852,36 +861,108 @@ fn listen() {
     assert_eq!(results[1], "/main\n+nav\n+nav\n-nav\n");
 }
 
-/// keyd-rs only: a keyboard that another program has grabbed at the start (a boot splash) is taken once it lets go,
-/// but not while a key is held. keyd tries once.
-#[test]
-#[ignore = "runs as root in a VM: mise run e2e"]
-fn grabbed_by_another_program() {
-    let Some(env) = env() else { return };
-    let kbd = Fake::keyboard();
+fn grab_keyboard(kbd: &Fake, mode: OFlags) -> OwnedFd {
     let other = rustix::fs::open(
         &kbd.evdev,
-        OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        mode | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .unwrap();
     sys::ioctl_int(&other, sys::EVIOCGRAB, 1).unwrap();
 
+    other
+}
+
+/// A close must suffice without any new input. A bystander closing the device while it is
+/// still busy must neither start polling nor log another warning.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn grabbed_by_another_program_close() {
+    let Some(env) = env() else { return };
+    let kbd = Fake::keyboard();
+    let other = grab_keyboard(&kbd, OFlags::RDONLY);
     let mut d = Daemon::start(&env.rs, "[ids]\n*\n[main]\na = b\n");
     d.wait_log("Failed to grab");
-    // Past the first tries; the key goes down while the other program has the keyboard.
-    std::thread::sleep(Duration::from_millis(500));
-    kbd.key(KEY_S, true);
-    sys::ioctl_int(&other, sys::EVIOCGRAB, 0).unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
-    while let Ok(l) = d.log.try_recv() {
-        assert!(!l.contains("match"), "grabbed with a key held: {l}");
-        assert!(!l.contains("Failed to grab"), "warned again: {l}");
-        d.seen.push(l);
-    }
-    kbd.key(KEY_S, false);
-    d.wait_log("match");
+    drop(std::fs::File::open(&kbd.evdev).unwrap());
+    std::thread::sleep(Duration::from_millis(200));
+    let calls = syscalls_during(d.child.0.id(), || {
+        std::thread::sleep(Duration::from_millis(1200));
+    });
+    assert!(
+        !calls
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "ioctl" | "timerfd_settime")),
+        "{calls:?}"
+    );
 
+    let start = Instant::now();
+    drop(other);
+    d.wait_match("e2e keyboard");
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert_eq!(
+        d.seen
+            .iter()
+            .filter(|l| l.contains("Failed to grab"))
+            .count(),
+        1
+    );
+    assert_remapped(&kbd, &d);
+}
+
+/// A custom delay applies only to the closed device. A second keyboard works while the first is busy.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn grabbed_by_another_program_custom_delay() {
+    let Some(env) = env() else { return };
+    let kbd = Fake::keyboard();
+    let other = grab_keyboard(&kbd, OFlags::RDWR);
+    let keys: Vec<u16> = (1..=248).collect();
+    let second = Fake::new("second keyboard", 0x1234, 0x5679, &keys, &[], &[]);
+    let mut d = Daemon::start_with_delays(&env.rs, "[ids]\n*\n[main]\na = b\n", Some("250"));
+    d.wait_log("Failed to grab");
+    d.wait_match("second keyboard");
+    assert_remapped(&second, &d);
+
+    let start = Instant::now();
+    drop(other);
+    d.wait_match("e2e keyboard");
+    assert!(start.elapsed() >= Duration::from_millis(240));
+    assert_remapped(&kbd, &d);
+}
+
+/// An explicit ungrab leaves the file open. The next press and release pass through unchanged.
+#[test]
+#[ignore = "runs as root in a VM: mise run e2e"]
+fn grabbed_by_another_program() {
+    let Some(env) = env() else { return };
+    let kbd = Fake::keyboard();
+    let other = grab_keyboard(&kbd, OFlags::RDWR);
+    let mut d = Daemon::start(&env.rs, "[ids]\n*\n[main]\na = b\n");
+    d.wait_log("Failed to grab");
+
+    // A snapshot on reload sees S held, but only the other program sees its release.
+    kbd.key(KEY_S, true);
+    assert!(d.client(&["reload"]).starts_with("exit 0"));
+    kbd.key(KEY_S, false);
+    sys::ioctl_int(&other, sys::EVIOCGRAB, 0).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    kbd.key(KEY_A, true);
+    assert_eq!(d.output(Duration::from_millis(100)), Vec::<String>::new());
+    kbd.key(KEY_A, false);
+    d.wait_match("e2e keyboard");
+    let mut buf = [0; EVENT_SIZE];
+    let mut keys = Vec::new();
+    while let Ok(EVENT_SIZE) = rustix::io::read(&other, &mut buf) {
+        let ev = Event::from_bytes(&buf);
+        if ev.ty == EV_KEY && ev.code == KEY_A {
+            keys.push(ev.value);
+        }
+    }
+    assert_eq!(keys, [1, 0]);
+    assert_remapped(&kbd, &d);
+}
+
+fn assert_remapped(kbd: &Fake, d: &Daemon) {
     kbd.key(KEY_A, true);
     kbd.key(KEY_A, false);
     let mut buf = [0u8; EVENT_SIZE];
