@@ -90,6 +90,12 @@ struct ConfigEnt {
     deadline: Option<i64>,
 }
 
+/// The delay before the try number `index` to grab a device that another program had, by the device's config.
+fn retry_delay(configs: &[ConfigEnt], kbd: Option<usize>, index: usize) -> Option<i64> {
+    let config = &configs.get(kbd?)?.kbd.config;
+    config.grab_retry_delays.get(index).map(|&ms| ms.into())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DevState {
     /// keyd's own virtual devices: only their LEDs matter.
@@ -110,7 +116,7 @@ struct Dev {
     /// The keyd codes the device has pressed on its keyboard and not released.
     held: [bool; 256],
     warned_busy: bool,
-    /// Deadline after a close and the index of the next delay.
+    /// After a close: when to try the grab, and which of the config's delays comes after that.
     retry: Option<(i64, usize)>,
     /// After `SYN_DROPPED`: the events up to the next report are incomplete.
     dropping: bool,
@@ -202,7 +208,6 @@ pub struct Daemon {
     timer_armed: Option<u64>,
     inotify: OwnedFd,
     watching_closes: bool,
-    grab_delays: Vec<u32>,
     server: ipc::Server,
     accepting: bool,
     configs: Vec<ConfigEnt>,
@@ -233,18 +238,6 @@ impl Daemon {
     /// scheduling, locked memory, then the configs and devices, as keyd does.
     #[must_use]
     pub fn new(paths: Paths) -> Self {
-        let grab_delays = match std::env::var("KEYD_GRAB_RETRY_MS") {
-            Ok(value) => value
-                .split(',')
-                .map(str::parse::<u32>)
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap_or_else(|_| {
-                    log::die("KEYD_GRAB_RETRY_MS expects comma-separated delays in milliseconds")
-                }),
-            Err(std::env::VarError::NotPresent) => vec![10, 50],
-            Err(e) => fatal("KEYD_GRAB_RETRY_MS", e),
-        };
-
         let group = crate::sys::group_id(c"keyd").ok().flatten();
         if group.is_none() {
             log::log(
@@ -301,7 +294,6 @@ impl Daemon {
             timer_armed: None,
             inotify,
             watching_closes: false,
-            grab_delays,
             server,
             accepting: true,
             configs: Vec::new(),
@@ -672,10 +664,8 @@ impl Daemon {
                 && let Some((at, next)) = d.retry
                 && at <= now
             {
-                d.retry = self
-                    .grab_delays
-                    .get(next)
-                    .map(|&delay| (now + i64::from(delay), next + 1));
+                d.retry = retry_delay(&self.configs, d.kbd, next)
+                    .map(|delay| (now.saturating_add(delay), next + 1));
                 self.try_grab(slot);
             }
         }
@@ -938,11 +928,13 @@ impl Daemon {
                 // Linux sends fsnotify_close before evdev_release drops the grab. Start a finite
                 // schedule without postponing a pending attempt. Overflow may hide any close.
                 let overflow = ev.events().contains(inotify::ReadFlags::QUEUE_OVERFLOW);
-                let at = now_ms() + i64::from(self.grab_delays[0]);
+                let now = now_ms();
                 for d in self.devices.iter_mut().flatten() {
                     if d.state == DevState::AwaitingGrab
                         && (overflow || d.dev.path.file_name() == name)
+                        && let Some(delay) = retry_delay(&self.configs, d.kbd, 0)
                     {
+                        let at = now.saturating_add(delay);
                         d.retry = Some((d.retry.map_or(at, |(old, _)| old.min(at)), 1));
                     }
                 }

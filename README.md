@@ -107,9 +107,9 @@ Besides the bugs above, which it doesn't have:
   each grab because another program can receive a press or release that keyd-rs misses.
 - **A busy keyboard can be taken without a reload.** keyd tries once. keyd-rs waits without polling. When a program
   closes the device or exits, keyd-rs tries to grab it after 10 ms and, if necessary, again 50 ms later. Linux can
-  report the close just before it releases the grab. Set the daemon's `KEYD_GRAB_RETRY_MS` environment variable
-  to a comma-separated list of delays in milliseconds to change the timing and number of attempts. For example,
-  `Environment=KEYD_GRAB_RETRY_MS=20` in a systemd `[Service]` override gives one attempt after 20 ms.
+  report the close just before it releases the grab. `grab_retry_delays` in a config's `[global]` section changes
+  the delays and the number of attempts, for the keyboards of that config: milliseconds separated by commas (default:
+  `10, 50`), or `none`. keyd itself warns about this option and ignores it.
   If the program releases the grab but keeps the device open, the next key event wakes keyd-rs. The first
   keystroke passes through unchanged. Remapping starts once all keys are up.
 - **Keys held on a device that goes away are released.** keyd leaves them pressed on its virtual keyboard. When the
