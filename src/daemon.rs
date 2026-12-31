@@ -8,6 +8,7 @@
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use rustix::event::epoll;
@@ -17,9 +18,7 @@ use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, 
 
 use crate::config::{Config, Diagnostics, ID_KEY, ID_KEYBOARD, ID_MOUSE, ID_TRACKPAD, LayerType};
 use crate::evdev::{CAP_KEY, CAP_KEYBOARD, CAP_MOUSE, CAP_MOUSE_ABS, Device, DeviceEvent, Filter};
-use crate::input::{
-    EV_KEY, EV_SYN, EVENT_SIZE, Event, KEY_BITS_LEN, LED_CAPSL, SYN_DROPPED, SYN_REPORT,
-};
+use crate::input::{EV_SYN, EVENT_SIZE, Event, KEY_BITS_LEN, LED_CAPSL, SYN_DROPPED, SYN_REPORT};
 use crate::ipc::{self, MESSAGE_SIZE, Message};
 use crate::keyboard::{self, Keyboard, LayerChange};
 use crate::keys::{
@@ -36,10 +35,6 @@ const MAX_CONNECTIONS: usize = 64;
 const MAX_LISTENERS: usize = 32;
 /// keyd gives a client a second to send its request.
 const CLIENT_TIMEOUT_MS: i64 = 1000;
-/// How long to wait before trying again to grab a device that another program has: the first time, doubled up to the
-/// most.
-const GRAB_RETRY_MIN_MS: i64 = 50;
-const GRAB_RETRY_MAX_MS: i64 = 1000;
 /// Scroll steps taken from one wheel event: a device can report any value.
 const MAX_SCROLL_TICKS: i32 = 64;
 
@@ -114,10 +109,9 @@ struct Dev {
     kbd: Option<usize>,
     /// The keyd codes the device has pressed on its keyboard and not released.
     held: [bool; 256],
-    /// While awaiting the grab: the keys held, by evdev code, as the stream of events has shown them.
-    tracked: [u8; KEY_BITS_LEN],
-    /// While another program has the device grabbed: when to try again, and the wait after that, in ms.
-    retry: Option<(i64, i64)>,
+    warned_busy: bool,
+    /// Deadline after a close and the index of the next delay.
+    retry: Option<(i64, usize)>,
     /// After `SYN_DROPPED`: the events up to the next report are incomplete.
     dropping: bool,
 }
@@ -207,6 +201,8 @@ pub struct Daemon {
     timer: OwnedFd,
     timer_armed: Option<u64>,
     inotify: OwnedFd,
+    watching_closes: bool,
+    grab_delays: Vec<u32>,
     server: ipc::Server,
     accepting: bool,
     configs: Vec<ConfigEnt>,
@@ -237,6 +233,18 @@ impl Daemon {
     /// scheduling, locked memory, then the configs and devices, as keyd does.
     #[must_use]
     pub fn new(paths: Paths) -> Self {
+        let grab_delays = match std::env::var("KEYD_GRAB_RETRY_MS") {
+            Ok(value) => value
+                .split(',')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap_or_else(|_| {
+                    log::die("KEYD_GRAB_RETRY_MS expects comma-separated delays in milliseconds")
+                }),
+            Err(std::env::VarError::NotPresent) => vec![10, 50],
+            Err(e) => fatal("KEYD_GRAB_RETRY_MS", e),
+        };
+
         let group = crate::sys::group_id(c"keyd").ok().flatten();
         if group.is_none() {
             log::log(
@@ -292,6 +300,8 @@ impl Daemon {
             timer,
             timer_armed: None,
             inotify,
+            watching_closes: false,
+            grab_delays,
             server,
             accepting: true,
             configs: Vec::new(),
@@ -510,7 +520,7 @@ impl Daemon {
             state,
             kbd: None,
             held: [false; 256],
-            tracked: [0; KEY_BITS_LEN],
+            warned_busy: false,
             retry: None,
             dropping: false,
         });
@@ -551,17 +561,15 @@ impl Daemon {
                 return;
             }
 
-            // From here the stream of key events shows which keys are held: the snapshot takes the key
-            // events still queued.
             set_filter(&mut d.dev, Filter::Keys);
-            if d.dev.key_state(&mut d.tracked).is_err() {
-                d.tracked = [0; KEY_BITS_LEN];
-            }
-            d.retry = None;
             d.state = DevState::AwaitingGrab;
+            // Watch before checking the keys or trying the grab. Even a key already held at startup
+            // could be released into another program's grab.
+            self.watch_closes(true);
             self.try_grab(slot);
         } else {
             d.kbd = None;
+            d.warned_busy = false;
             d.retry = None;
             if d.state == DevState::Grabbed {
                 let _ = d.dev.grab(false);
@@ -594,25 +602,34 @@ impl Daemon {
         ));
     }
 
-    /// Grabs a device awaiting it once the keys it has reported pressed are released. keyd instead polls the
-    /// key state in a busy loop, at real-time priority, then sleeps 100 µs and hopes that the release has reached
-    /// everyone. Here the release has: it arrived through the same delivery as everyone else's.
-    ///
-    /// What remains: the kernel updates the key state when an event comes and delivers the event at the next
-    /// report; a key released before the device was opened whose report hadn't been delivered when its state was
-    /// read, or a key pressed between the last read and the grab, reaches others without its release.
+    fn watch_closes(&mut self, enable: bool) {
+        if self.watching_closes == enable {
+            return;
+        }
+        let mut flags = inotify::WatchFlags::CREATE;
+        if enable {
+            flags |= inotify::WatchFlags::CLOSE;
+        }
+        inotify::add_watch(&self.inotify, &self.paths.input_dir, flags)
+            .unwrap_or_else(|e| fatal("inotify", e));
+        self.watching_closes = enable;
+    }
+
     fn try_grab(&mut self, slot: usize) {
         let Some(d) = &mut self.devices[slot] else {
             return;
         };
-        if d.state != DevState::AwaitingGrab || d.tracked.iter().any(|&b| b != 0) {
+        // Another grab can hide either half of a keystroke. Take a fresh snapshot, which also
+        // discards queued key events from before the grab. The check and grab aren't atomic.
+        let mut keys = [0; KEY_BITS_LEN];
+        if d.dev.key_state(&mut keys).is_err() || keys.iter().any(|&b| b != 0) {
             return;
         }
 
         if let Err(e) = d.dev.grab(true) {
             crate::debug!(1, "grab {}: {e}", d.dev.path.display());
             let busy = e.raw_os_error() == Some(libc::EBUSY);
-            if d.retry.is_none() {
+            if !d.warned_busy {
                 log::log(&format!(
                     "DEVICE: y{{WARNING}} Failed to grab {}{}\n",
                     d.dev.path.display(),
@@ -624,11 +641,11 @@ impl Daemon {
                 ));
             }
             if busy {
-                let wait = d.retry.map_or(GRAB_RETRY_MIN_MS, |(_, wait)| wait);
-                d.retry = Some((now_ms() + wait, (wait * 2).min(GRAB_RETRY_MAX_MS)));
+                d.warned_busy = true;
                 return;
             }
             d.kbd = None;
+            d.warned_busy = false;
             d.retry = None;
             d.state = DevState::Ignored;
             let filter = if d.dev.capabilities & CAP_MOUSE != 0 {
@@ -641,6 +658,7 @@ impl Daemon {
         }
 
         d.state = DevState::Grabbed;
+        d.warned_busy = false;
         d.retry = None;
         d.dropping = false;
         d.held = [false; 256];
@@ -648,24 +666,18 @@ impl Daemon {
         self.log_match(slot);
     }
 
-    /// Tries again to grab the devices that another program had: a boot splash that keeps the keyboard until the
-    /// login screen, for one. keyd tries once.
     fn retry_grabs(&mut self, now: i64) {
         for slot in 0..self.devices.len() {
-            let Some(d) = &mut self.devices[slot] else {
-                continue;
-            };
-            let Some((at, wait)) = d.retry else { continue };
-            if at > now {
-                continue;
+            if let Some(d) = &mut self.devices[slot]
+                && let Some((at, next)) = d.retry
+                && at <= now
+            {
+                d.retry = self
+                    .grab_delays
+                    .get(next)
+                    .map(|&delay| (now + i64::from(delay), next + 1));
+                self.try_grab(slot);
             }
-            // The other program got the events since: the keys held have to be read anew. With one held, the next
-            // look is at the next try, as its release may go to the other program too.
-            d.retry = Some((now + wait, wait));
-            if d.dev.key_state(&mut d.tracked).is_err() {
-                d.tracked = [0; KEY_BITS_LEN];
-            }
-            self.try_grab(slot);
         }
     }
 
@@ -776,14 +788,6 @@ impl Daemon {
                 d.dropping = true;
                 d.dev.conv.reset();
                 return;
-            }
-        }
-
-        if d.state == DevState::AwaitingGrab && ev.ty == EV_KEY && ev.value != 2 {
-            let i = usize::from(ev.code / 8);
-            if let Some(b) = d.tracked.get_mut(i) {
-                let bit = 1 << (ev.code % 8);
-                *b = if ev.value != 0 { *b | bit } else { *b & !bit };
             }
         }
 
@@ -919,14 +923,28 @@ impl Daemon {
         {
             let mut reader = inotify::Reader::new(&self.inotify, &mut buf);
             while let Ok(ev) = reader.next() {
-                if let Some(name) = ev.file_name()
-                    && name.to_bytes().starts_with(b"event")
-                {
-                    names.push(self.paths.input_dir.join(
-                        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(
-                            name.to_bytes(),
-                        ),
-                    ));
+                let name = ev
+                    .file_name()
+                    .map(|n| std::ffi::OsStr::from_bytes(n.to_bytes()));
+                if ev.events().contains(inotify::ReadFlags::CREATE) {
+                    if let Some(name) = name
+                        && name.as_bytes().starts_with(b"event")
+                    {
+                        names.push(self.paths.input_dir.join(name));
+                    }
+                    continue;
+                }
+
+                // Linux sends fsnotify_close before evdev_release drops the grab. Start a finite
+                // schedule without postponing a pending attempt. Overflow may hide any close.
+                let overflow = ev.events().contains(inotify::ReadFlags::QUEUE_OVERFLOW);
+                let at = now_ms() + i64::from(self.grab_delays[0]);
+                for d in self.devices.iter_mut().flatten() {
+                    if d.state == DevState::AwaitingGrab
+                        && (overflow || d.dev.path.file_name() == name)
+                    {
+                        d.retry = Some((d.retry.map_or(at, |(old, _)| old.min(at)), 1));
+                    }
                 }
             }
         }
@@ -1308,6 +1326,15 @@ impl Daemon {
         let mut events = [MaybeUninit::<epoll::Event>::uninit(); 32];
 
         loop {
+            if self.watching_closes
+                && !self
+                    .devices
+                    .iter()
+                    .flatten()
+                    .any(|d| d.state == DevState::AwaitingGrab)
+            {
+                self.watch_closes(false);
+            }
             let (ready, _) = match epoll::wait(&self.epoll, &mut events, None) {
                 Ok(r) => r,
                 Err(rustix::io::Errno::INTR) => continue,
